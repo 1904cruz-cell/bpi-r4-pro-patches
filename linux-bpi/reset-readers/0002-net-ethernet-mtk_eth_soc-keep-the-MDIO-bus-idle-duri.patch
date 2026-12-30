@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 12:59:30 +0000
+Subject: [PATCH 2/2] net: ethernet: mtk_eth_soc: keep the MDIO bus idle during
+ a reset
+
+The registers of the MDIO controller belong to the Ethernet block, which
+mtk_pending_work() resets together with the frame engine. mtk_stop() stops
+the PHYs of the MACs, but not those of a switch on the same bus. They are
+polled all the time, and an access to a block that is held in reset never
+gets an answer.
+
+Hold the lock of the bus for the reset itself, and until the clock divider
+of the bus is set again.
+
+A hang was only seen with readers of the interface counters, which the
+previous patch keeps out. This one closes the same window for the MDIO bus.
+It was found by reading the code with an AI assistant (Claude), which also
+wrote the patch. In this form it is only compile-tested.
+
+Fixes: 9ea4d311509f ("net: ethernet: mediatek: add the whole ethernet reset into the reset process")
+Signed-off-by: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+---
+ drivers/net/ethernet/mediatek/mtk_eth_soc.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+index 4eb1abacf..4064a9abe 100644
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -7769,6 +7769,12 @@ static int mtk_hw_init(struct mtk_eth *eth, bool reset)
+ 
+ 	msleep(100);
+ 
++	/* The MDIO controller is in one of the blocks that are held in reset,
++	 * and the PHYs of a switch are polled all the time.
++	 */
++	if (reset && eth->mii_bus)
++		mutex_lock(&eth->mii_bus->mdio_lock);
++
+ 	if (reset)
+ 		mtk_hw_warm_reset(eth);
+ 	else
+@@ -7778,6 +7784,9 @@ static int mtk_hw_init(struct mtk_eth *eth, bool reset)
+ 	if (reset && !MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7628))
+ 		mtk_mdio_config(eth);
+ 
++	if (reset && eth->mii_bus)
++		mutex_unlock(&eth->mii_bus->mdio_lock);
++
+ 	if (mtk_is_netsys_v3_or_greater(eth)) {
+ 		/* Set FE to PDMAv2 if necessary */
+ 		val = mtk_r32(eth, MTK_FE_GLO_MISC);
+-- 
+2.43.0
+

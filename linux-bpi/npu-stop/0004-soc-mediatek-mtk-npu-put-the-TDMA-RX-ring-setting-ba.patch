@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 13:00:35 +0000
+Subject: [PATCH 4/4] soc: mediatek: mtk-npu: put the TDMA RX ring setting back
+ on stop
+
+A TOPS program that serves all four TDMA RX rings, as our version of
+tops-aqm does, sets bit 6 of NETSYS 0x162c. Nothing clears the bit again: it
+survives the stop of the program and the removal of the module. A program
+loaded after it that expects its frames in ring 0 alone then gets them
+spread over four rings and sends them out of order, until the next reboot.
+
+The driver already turns the TDMA off after the cores stopped, also for a
+program that hangs and cannot clean up. Clear the bit there.
+
+In this form it is only compile-tested.
+
+Written with an AI assistant (Claude).
+
+Signed-off-by: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+---
+ drivers/soc/mediatek/mtk-npu/core.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/drivers/soc/mediatek/mtk-npu/core.c b/drivers/soc/mediatek/mtk-npu/core.c
+index e3e9662d6..77459f2eb 100644
+--- a/drivers/soc/mediatek/mtk-npu/core.c
++++ b/drivers/soc/mediatek/mtk-npu/core.c
+@@ -54,6 +54,9 @@
+ 
+ /* netsys TDMA and the PSE output queue in front of it (port 10) */
+ #define NPU_PHYS_BASE			0x09100000
++/* bit 6 spreads the frames over all four TDMA RX rings, 0 after a reset */
++#define NETSYS_TDMA_RX_CFG		0x162c
++#define NETSYS_TDMA_RX_ALL_RINGS	BIT(6)
+ #define TDMA_TX_BASE			0x6000
+ #define TDMA_RX_BASE(r)			(0x6100 + 0x10 * (r))
+ #define TDMA_RX_CNT(r)			(0x6104 + 0x10 * (r))
+@@ -1031,6 +1034,10 @@ static void npu_dma_stop(struct mtk_npu *n)
+ 			dev_err(n->dev, "%u pages stay in PSE port 10 and are lost to all ports: reboot soon\n",
+ 				oq);
+ 		stuck |= !idle;
++
++		/* the next program may serve ring 0 alone */
++		npu_netsys_rmw(n, NETSYS_TDMA_RX_CFG,
++			       NETSYS_TDMA_RX_ALL_RINGS, 0);
+ 	}
+ 
+ 	WRITE_ONCE(n->dma_stuck, stuck);
+-- 
+2.43.0
+

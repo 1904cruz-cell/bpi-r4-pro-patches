@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 13:00:35 +0000
+Subject: [PATCH 3/4] soc: mediatek: mtk-npu: do not read core memory while the
+ cores are stopped
+
+The debugfs file mem only checked that the NPU is powered. After a fault
+the supervisor holds the cores in reset for 10 s, 60 s or 10 min, and
+during that time a read of the TCM of a core may never complete. The driver
+itself loads the TCMs only after it took the core out of reset.
+
+On a BPI-R4 Pro 8X the whole system stopped without a message while a
+script polled the management core's DTCM, shortly after the supervisor had
+stopped the cores for the second time; the hardware watchdog rebooted it.
+That this read was the cause is likely, but not proven.
+
+Take the lock that serializes starting and stopping the cores, and refuse
+the read with -ENODEV unless they run.
+
+In this form it is only compile-tested.
+
+Written with an AI assistant (Claude).
+
+Signed-off-by: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+---
+ drivers/soc/mediatek/mtk-npu/core.c | 17 ++++++++++++++++-
+ 1 file changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/soc/mediatek/mtk-npu/core.c b/drivers/soc/mediatek/mtk-npu/core.c
+index e440107ca..e3e9662d6 100644
+--- a/drivers/soc/mediatek/mtk-npu/core.c
++++ b/drivers/soc/mediatek/mtk-npu/core.c
+@@ -645,16 +645,31 @@ static int npu_mem_show(struct seq_file *s, void *data)
+ 	struct mtk_npu *n = s->private;
+ 	u32 off = READ_ONCE(n->mem_off), words = READ_ONCE(n->mem_words);
+ 	u32 i;
++	int ret;
+ 
+-	if (!n->powered || !npu_mem_valid(off, words))
++	if (!npu_mem_valid(off, words))
+ 		return -EINVAL;
+ 
++	/*
++	 * The TCMs belong to the cores: a read may never complete while the
++	 * core is held in reset, and that takes the whole system down. The
++	 * lock keeps the cores from being stopped or booted meanwhile.
++	 */
++	ret = mutex_lock_interruptible(&n->ctl);
++	if (ret)
++		return ret;
++	if (!n->running) {
++		mutex_unlock(&n->ctl);
++		return -ENODEV;
++	}
++
+ 	for (i = 0; i < words; i++) {
+ 		if (!(i % 4))
+ 			seq_printf(s, "%s0x%06x:", i ? "\n" : "", off + 4 * i);
+ 		seq_printf(s, " %08x", npu_read(off + 4 * i));
+ 	}
+ 	seq_putc(s, '\n');
++	mutex_unlock(&n->ctl);
+ 
+ 	return 0;
+ }
+-- 
+2.43.0
+

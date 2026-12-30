@@ -1,0 +1,175 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 13:02:55 +0000
+Subject: [PATCH 09/12] Parse a frame with fewer reads and calls
+
+classify() reads the frame's head through rdw(), a function call with a
+memw in front of each read. The barrier is not needed there: the one after
+the descriptor's DDONE, or after the head copy, comes before all of these
+reads. Make rdw() inline and drop the barrier; hp_copy() gets one at its
+end, and wrw() one after the write because set_ce() and pad_head() read the
+word again.
+
+Compile the part behind the EtherType twice, so that the header offset is
+a constant for frames without a VLAN tag, and do not read the TCP flags of
+a frame that carries more than 60 bytes behind the IP header: no pure ACK
+is that long.
+
+It has run on a BPI-R4 Pro 8X since, as part of our version with all these
+patches and more.
+
+Written with an AI assistant (Claude).
+
+Signed-off-by: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+---
+ parse.h     | 61 +++++++++++++++++++++++++++++++++--------------------
+ test/test.c |  4 ++--
+ tops.c      |  9 +++++---
+ 3 files changed, 46 insertions(+), 28 deletions(-)
+
+diff --git a/parse.h b/parse.h
+index 891c45e..475608e 100644
+--- a/parse.h
++++ b/parse.h
+@@ -33,7 +33,7 @@ struct meta {
+ 	u8 pad;
+ };
+ 
+-u32 rdw(u32 addr);	/* provided by the caller (target: volatile load; tests: memory) */
++static inline u32 rdw(u32 addr);	/* provided by the caller (target: load; tests: memory) */
+ 
+ static inline u32 fw(struct frame *f, u32 k)
+ {
+@@ -76,28 +76,12 @@ static inline u32 mix(u32 x)
+ 	return x;
+ }
+ 
+-/*
+- * dir_up: the frame goes to the WAN (host = source address), else from it (host = destination). tops_entry: the
+- * device stamped into the PPE entry by the kernel (1..63, 0 = none), used for IPv4 upload whose source is the WAN
+- * address after NAT. foe: the FOE hash from RX w3.
+- */
+-static inline void classify(struct frame *f, u32 dir_up, u32 tops_entry, u32 foe, struct meta *m)
++/* classify() from the IP header at off on; inlined into it twice, so that for frames without a VLAN tag off is constant */
++static inline __attribute__((always_inline)) void classify_l3(struct frame *f, u32 et, u32 off, u32 dir_up,
++							      u32 tops_entry, struct meta *m)
+ {
+-	u32 off = 12, et, n, l4 = 0, proto = 0, paylen = 0, hk = 0, sport = 0, dport = 0, sa, da;
++	u32 n, l4 = 0, proto = 0, paylen = 0, hk = 0, sport = 0, dport = 0, sa, da;
+ 
+-	m->ack = 0;
+-	m->flags = 0;
+-	m->l3 = 0;
+-	m->ip = 0;
+-	m->host = 0;
+-	m->sig = foe & 0xffff;
+-	m->flow = (foe ^ (foe >> 8)) % AQM_NFLOW;
+-	et = fbe16(f, off);
+-	for (n = 0; n < 2 && (et == 0x8100 || et == 0x88a8); n++) {
+-		off += 4;
+-		et = fbe16(f, off);
+-	}
+-	off += 2;
+ 	if (et == 0x0800) {
+ 		u32 ihl = (fb(f, off) & 0xf) * 4, tot = fbe16(f, off + 2), frag = fbe16(f, off + 6) & 0x3fff;
+ 
+@@ -142,8 +126,12 @@ static inline void classify(struct frame *f, u32 dir_up, u32 tops_entry, u32 foe
+ 	if (proto != 6 && proto != 17)
+ 		return;
+ 	if (proto == 6 && l4 + 20 <= 4 * PW) {
+-		u32 doff = (fb(f, l4 + 12) >> 4) * 4, flags = fb(f, l4 + 13), o, ok = 1;
++		u32 doff, flags, o, ok = 1;
+ 
++		if (paylen > 60)	/* more than any TCP header: it carries data */
++			return;
++		doff = (fb(f, l4 + 12) >> 4) * 4;
++		flags = fb(f, l4 + 13);
+ 		if (doff < 20 || paylen != doff || flags != 0x10 || l4 + doff > 4 * PW)
+ 			return;
+ 		/* options: only EOL, NOP and timestamps keep it filterable (no SACK, no window scale changes) */
+@@ -170,7 +158,34 @@ static inline void classify(struct frame *f, u32 dir_up, u32 tops_entry, u32 foe
+ 	}
+ }
+ 
+-void wrw(u32 addr, u32 v);	/* provided by the caller */
++/*
++ * dir_up: the frame goes to the WAN (host = source address), else from it (host = destination). tops_entry: the
++ * device stamped into the PPE entry by the kernel (1..63, 0 = none), used for IPv4 upload whose source is the WAN
++ * address after NAT. foe: the FOE hash from RX w3.
++ */
++static inline void classify(struct frame *f, u32 dir_up, u32 tops_entry, u32 foe, struct meta *m)
++{
++	u32 off = 12, et, n;
++
++	m->ack = 0;
++	m->flags = 0;
++	m->l3 = 0;
++	m->ip = 0;
++	m->host = 0;
++	m->sig = foe & 0xffff;
++	m->flow = (foe ^ (foe >> 8)) % AQM_NFLOW;
++	et = fbe16(f, off);
++	for (n = 0; n < 2 && (et == 0x8100 || et == 0x88a8); n++) {
++		off += 4;
++		et = fbe16(f, off);
++	}
++	if (!n)
++		classify_l3(f, et, 14, dir_up, tops_entry, m);
++	else
++		classify_l3(f, et, off + 2, dir_up, tops_entry, m);
++}
++
++static inline void wrw(u32 addr, u32 v);	/* provided by the caller */
+ 
+ static inline void wb(u32 base, u32 off, u32 v)
+ {
+diff --git a/test/test.c b/test/test.c
+index ba5f569..8998739 100644
+--- a/test/test.c
++++ b/test/test.c
+@@ -15,8 +15,8 @@ static int fails, checks;
+ 
+ /* --- memory for parse.h ---------------------------------------------------------------------------------------- */
+ static unsigned char mem[1 << 16];
+-u32 rdw(u32 a) { u32 v; memcpy(&v, mem + a, 4); return v; }
+-void wrw(u32 a, u32 v) { memcpy(mem + a, &v, 4); }
++static inline u32 rdw(u32 a) { u32 v; memcpy(&v, mem + a, 4); return v; }
++static inline void wrw(u32 a, u32 v) { memcpy(mem + a, &v, 4); }
+ 
+ /* --- engine harness -------------------------------------------------------------------------------------------- */
+ static struct aqm Q;
+diff --git a/tops.c b/tops.c
+index b2e6ea3..3f33814 100644
+--- a/tops.c
++++ b/tops.c
+@@ -327,14 +327,16 @@ static inline void wdt_kick(u32 core, u32 *last)
+ 	}
+ }
+ 
+-u32 rdw(u32 a)
++/* for parse.h: no barrier, the one after the descriptor's DDONE (or the head copy's end) stands before these reads */
++static inline u32 rdw(u32 a)
+ {
+-	return rd(a);
++	return rdp(a);
+ }
+ 
+-void wrw(u32 a, u32 v)
++static inline void wrw(u32 a, u32 v)
+ {
+ 	wr(a, v);
++	memw();		/* set_ce() and pad_head() read the word again */
+ }
+ 
+ static void to_host(u32 core, u32 msg1, u32 msg2)
+@@ -388,6 +390,7 @@ static u32 hp_copy(u32 src, u32 dst, u32 len)
+ 			return 1;
+ 		}
+ 	wr(ch + HP_CLRIRQ, 1);
++	memw();			/* before the reads of the copy */
+ 	return 0;
+ }
+ #endif
+-- 
+2.43.0
+

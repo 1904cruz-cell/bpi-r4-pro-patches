@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 17:35:52 +0000
+Subject: [PATCH] wifi: mt76: mt7996: reset the pad modes with the WFSYS
+
+After a full chip reset, or after unloading and loading the module, the
+firmware loads, but the first channel switch gets no answer, and further
+resets do not help:
+
+  Message 001a0034 (seq 3) timeout
+  chip full reset failed
+
+A memory dump shows that the WM firmware asserted. It had read an invalid
+EFUSE from A-die 0 when it started and had detected the wrong type.
+
+The ROM patch switches GPIO 23, 35-40, 49-54 and 63-68 to mode 1. A power
+cycle switches them back, and so does unbinding and rebinding both PCIe
+hosts, but the WFSYS reset does not. If they are in mode 1 when the ROM
+patch starts again, the registers of A-die 0 are at their power-on
+values afterwards and ignore writes:
+
+              power cycle   after the firmware ran
+  0x70005320  0x01111100    0x11111100
+  0x70005340  0x22222111    0x11111111
+  0x70005350  0x11111112    0x11111111
+  0x70005360  0x12222221    0x11111111
+  0x70005370  0x21111111    0x11111111
+  0x70005380  0x11122222    0x11111111
+
+Restore the modes while the WFSYS is held in reset. What the pads are used
+for is not documented, and the values were read on a single BE14 card, so
+do nothing unless all of these pads are in mode 1.
+
+MediaTek's driver for the MT6639 also switches pad modes back before this
+reset, when the ROM code reports an error, see mt6639_mcu_reinit().
+
+The pin mux printed with the variant type is read after this reset, so it
+now shows the restored values.
+
+Tested on one BE14 in a BPI-R4 Pro 8X with a 7.3 kernel: 15 of 15 full
+resets, ten of them under load, and 3 of 3 forced firmware crashes brought
+all bands back without a power cycle. Unloading and loading the module
+worked 3 of 3 times on the 2.4 GHz band, the only one tried there, with an
+earlier version that did not look at the pads first. Without the writes the
+next start failed every time.
+
+That kernel had more fixes for the full reset. On this tree the patch was
+only compiled.
+
+Written with an AI assistant (Claude).
+
+Fixes: 27015b6fbcca ("wifi: mt76: mt7996: enable full system reset support")
+Signed-off-by: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+---
+ .../net/wireless/mediatek/mt76/mt7996/init.c  | 38 +++++++++++++++++++
+ 1 file changed, 38 insertions(+)
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7996/init.c b/drivers/net/wireless/mediatek/mt76/mt7996/init.c
+index ecd36d367..eb64a6159 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt7996/init.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7996/init.c
+@@ -904,10 +904,48 @@ mt7996_unregister_phy(struct mt7996_phy *phy)
+ 		mt76_led_cleanup(phy->mt76);
+ }
+ 
++/* The ROM patch switches these pads to mode 1, and the WFSYS reset does not
++ * switch them back. If they are left like this, the next ROM patch does not
++ * set up A-die 0, and the firmware asserts on the first channel switch.
++ *
++ * The values are the ones a BE14 card has after a power cycle.
++ */
++static void mt7996_reset_pad_mode(struct mt7996_dev *dev)
++{
++	static const struct {
++		u32 reg;
++		u32 mask;
++		u32 val;
++	} pads[] = {
++		/* GPIO 23 */
++		{ MT_CBTOP_PINMUX_320, GENMASK(31, 28), 0x00000000 },
++		/* GPIO 35-40 */
++		{ MT_CBTOP_PINMUX(0), GENMASK(31, 12), 0x22222000 },
++		{ MT_CBTOP_PINMUX(1), GENMASK(3, 0),   0x00000002 },
++		/* GPIO 49-54 */
++		{ MT_CBTOP_PINMUX(2), GENMASK(27, 4),  0x02222220 },
++		/* GPIO 63-68 */
++		{ MT_CBTOP_PINMUX(3), GENMASK(31, 28), 0x20000000 },
++		{ MT_CBTOP_PINMUX(4), GENMASK(19, 0),  0x00022222 },
++	};
++	int i;
++
++	/* leave the pads alone unless all of them are in mode 1 */
++	for (i = 0; i < ARRAY_SIZE(pads); i++)
++		if ((mt76_rr(dev, pads[i].reg) & pads[i].mask) !=
++		    (pads[i].mask & 0x11111111))
++			return;
++
++	for (i = 0; i < ARRAY_SIZE(pads); i++)
++		mt76_rmw(dev, pads[i].reg, pads[i].mask, pads[i].val);
++}
++
+ void mt7996_wfsys_reset(struct mt7996_dev *dev)
+ {
+ 	if (!is_mt7990(&dev->mt76)) {
+ 		mt76_set(dev, MT_WF_SUBSYS_RST, 0x1);
++		if (is_mt7996(&dev->mt76))
++			mt7996_reset_pad_mode(dev);
+ 		msleep(20);
+ 
+ 		mt76_clear(dev, MT_WF_SUBSYS_RST, 0x1);
+-- 
+2.43.0
+

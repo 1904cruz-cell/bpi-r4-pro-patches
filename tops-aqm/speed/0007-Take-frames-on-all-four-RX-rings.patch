@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 13:02:55 +0000
+Subject: [PATCH 07/12] Take frames on all four RX rings
+
+Only RX core 0 gets frames on an R4 Pro: the hardware fills ring 0 alone.
+MediaTek's management image ORs 0x1c0 into NETSYS 0x162c before it turns
+the TDMA on, and its driver expects the rings to be used in turn
+(tdma_get_next_rx_ring()). Set the same bits.
+
+The register reads 0x1b2 without this, so bit 6 is the one that changes.
+Measured on an R4 Pro with test frames in a loop (1514 bytes), without the
+patches before this one: both RX cores get the same number of frames, 8154
+instead of 4561 Mbit/s.
+
+Written with an AI assistant (Claude).
+
+Signed-off-by: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+---
+ tops.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/tops.c b/tops.c
+index 6c01da6..3ab387c 100644
+--- a/tops.c
++++ b/tops.c
+@@ -38,6 +38,7 @@
+ #define WRBK_RX_FIFO(x)	TDMA(0x348 + 4 * (x))
+ #define WRBK_SIDX	TDMA(0x388)
+ #define PREF_RX_FIFO1	TDMA(0x3ec)
++#define TDMA_RX_CFG	(NETSYS + 0x162cu)	/* bits 8:6 as MediaTek's firmware sets them */
+ #define PSE_OQ_TDMA	(NETSYS + 0x01b4u)	/* PSE OQ status 5: port 10 in bits 11:0 (pages) */
+ 
+ #define PREF_EN		(1u << 0)
+@@ -1387,6 +1388,8 @@ static u32 start(void)
+ 	tdma_reset();
+ 	wr(WRBK_TX, (rd(WRBK_TX) & 0xfff03fffu) | (1u << 14));	/* write-back threshold 1 */
+ 	wr(WRBK_RX, (rd(WRBK_RX) & 0xfff03fffu) | (1u << 14));
++	/* MediaTek's management image sets these bits before it turns the TDMA on, its driver expects all 4 rings in use */
++	setb(TDMA_RX_CFG, 7u << 6);
+ 	wr(INT_STA, 0xffffffffu);
+ 	setb(PREF_TX, PREF_EN);
+ 	setb(PREF_RX, PREF_EN);
+-- 
+2.43.0
+

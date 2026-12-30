@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 12:59:30 +0000
+Subject: [PATCH 1/2] net: ethernet: mtk_eth_soc: do not read the counters
+ during a reset
+
+Reading an interface counter while the frame engine is held in reset hangs
+the whole system until the watchdog bites: the bus never answers. Any
+reader of /proc/net/dev or /sys/class/net/*/statistics gets there through
+mtk_get_stats64(), which needs no RTNL and does not look at MTK_RESETTING.
+The interfaces still count as running, as mtk_pending_work() calls
+mtk_stop() directly. mtk_stats_work() and mtk_get_ethtool_stats() do look
+at the bit.
+
+A cold reset holds the blocks for a millisecond. mtk_hw_warm_reset() falls
+back to one when the frame engine does not become idle, which happens under
+load. A warm reset holds them for a microsecond, and it was never seen
+there.
+
+Do not touch the counters while MTK_RESETTING is set, and wait for the
+readers that came before. The same for the drop counters of the frame
+engine: mtk_stats_work() looks at the bit once, but a reset can begin right
+after that, and debugfs does not look at all.
+
+Seen on a BPI-R4 Pro 8X with a kernel based on 7.3.10, not with this tree:
+with two processes that read the counters all the time the first cold reset
+hung the system, without them three passed. With an earlier version of this
+patch and the next one, 5 cold resets without load, 5 cold ones under a
+download of 500 to 830 Mbit/s and 17 warm ones under load passed, all of
+them with the readers running. In this form it is only compile-tested.
+
+Found and written with an AI assistant (Claude).
+
+Fixes: 9ea4d311509f ("net: ethernet: mediatek: add the whole ethernet reset into the reset process")
+Signed-off-by: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+---
+ drivers/net/ethernet/mediatek/mtk_eth_soc.c | 17 ++++++++++++++++-
+ 1 file changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+index 32ce353e2..4eb1abacf 100644
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -1485,6 +1485,10 @@ void mtk_stats_update_mac(struct mtk_mac *mac)
+ 	struct mtk_hw_stats *hw_stats = mac->hw_stats;
+ 	struct mtk_eth *eth = mac->hw;
+ 
++	/* A block that is held in reset never answers, and the CPU hangs */
++	if (test_bit(MTK_RESETTING, &eth->state))
++		return;
++
+ 	u64_stats_update_begin(&hw_stats->syncp);
+ 
+ 	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7628)) {
+@@ -1593,7 +1597,7 @@ void mtk_fe_drop_update(struct mtk_eth *eth)
+ 	int i, n = mtk_fe_drop_count(eth);
+ 
+ 	spin_lock_bh(&eth->fe_drop_lock);
+-	for (i = 0; i < n; i++)
++	for (i = 0; i < n && !test_bit(MTK_RESETTING, &eth->state); i++)
+ 		eth->fe_drop[i] += mtk_r32(eth, mtk_fe_drop_regs[i].reg);
+ 	spin_unlock_bh(&eth->fe_drop_lock);
+ }
+@@ -8148,6 +8152,17 @@ static void mtk_pending_work(struct work_struct *work)
+ 	rtnl_lock();
+ 	set_bit(MTK_RESETTING, &eth->state);
+ 
++	/* wait for those that still read the counters */
++	for (i = 0; i < MTK_MAX_DEVS; i++) {
++		if (!eth->mac[i] || !eth->mac[i]->hw_stats)
++			continue;
++
++		spin_lock_bh(&eth->mac[i]->hw_stats->stats_lock);
++		spin_unlock_bh(&eth->mac[i]->hw_stats->stats_lock);
++	}
++	spin_lock_bh(&eth->fe_drop_lock);
++	spin_unlock_bh(&eth->fe_drop_lock);
++
+ 	mtk_prepare_for_reset(eth);
+ 	mtk_wed_fe_reset();
+ 	/* Run again reset preliminary configuration in order to avoid any
+-- 
+2.43.0
+

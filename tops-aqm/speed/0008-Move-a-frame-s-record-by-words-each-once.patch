@@ -1,0 +1,493 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 13:02:55 +0000
+Subject: [PATCH 08/12] Move a frame's record by words, each once
+
+With DRAM buffers the schedulers keep their 16-byte records in the
+packet SRAM, where a read costs about 33 cycles. The engine read them
+eleven times per frame, field by field: the flags five times over, the
+length three times. On an R4 Pro this made the scheduler the slowest
+core: about 1310 cycles per 1514-byte frame against 1020 with the
+records in its DTCM, 7.2 instead of 8.7 Gbit/s in the test loop.
+
+Let aqm_enqueue() take the new record from the caller and write it as
+words, and aqm_dequeue() leave a copy of the record in q->cur, which
+the caller reads instead. The ACK number is only moved for frames the
+ACK filter may drop, and the next pointer of a frame that has left a
+queue is not cleared any more, nothing looks at it.
+
+Counted in an emulator, per frame and with DRAM buffers: 3 instead of 11
+reads and 3 to 4 instead of 8 to 9 writes in the packet SRAM, one read
+less in L2, and about 25 instructions less.
+
+It has run on a BPI-R4 Pro 8X since, as part of our version with all these
+patches and more. What it does alone was only measured as said above.
+
+Written with an AI assistant (Claude).
+
+Signed-off-by: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+---
+ aqm.c       | 63 +++++++++++++++++++++++++++++++++--------------------
+ aqm.h       | 38 +++++++++++++++++++++++---------
+ test/test.c | 42 +++++++++++++++--------------------
+ tops.c      | 34 ++++++++++++++---------------
+ 4 files changed, 101 insertions(+), 76 deletions(-)
+
+diff --git a/aqm.c b/aqm.c
+index a291f99..0556db0 100644
+--- a/aqm.c
++++ b/aqm.c
+@@ -105,13 +105,15 @@ void aqm_pool(struct aqm *q, void *base, u32 shift, u32 n)
+ 
+ /* --- per-flow packet list ------------------------------------------------------------------------------------- */
+ 
++/* take the head frame off; its length is in q->cur then, load() fetches the rest */
+ static u32 pop(struct aqm *q, struct aqm_flow *f)
+ {
+ 	u32 id = f->head;
+ 
+ 	if (id == NONE)
+ 		return NONE;
+-	f->head = QP(q, id)->next;
++	q->cur.w0 = QP(q, id)->w0;
++	f->head = q->cur.next;
+ 	if (f->head == NONE)
+ 		f->tail = NONE;
+ 	if (f->tail_prev == id)
+@@ -121,11 +123,16 @@ static u32 pop(struct aqm *q, struct aqm_flow *f)
+ 		q->nflows--;
+ 		f->ovl = NONE;		/* an empty flow has no head to guard; ids are reused */
+ 	}
+-	f->bytes -= QP(q, id)->len;
+-	QP(q, id)->next = NONE;
++	f->bytes -= q->cur.len;
+ 	return id;
+ }
+ 
++static inline void load(struct aqm *q, u32 id)
++{
++	q->cur.ts = QP(q, id)->ts;
++	q->cur.w3 = QP(q, id)->w3;
++}
++
+ static void drop(struct aqm *q, u32 id, u32 reason)
+ {
+ 	q->st.backlog--;
+@@ -259,21 +266,25 @@ static void overload_signal(struct aqm *q, struct aqm_flow *f)
+ 	q->st.mark_over++;
+ }
+ 
+-void aqm_enqueue(struct aqm *q, u32 id, u32 fi, u32 hi, u32 now)
++void aqm_enqueue(struct aqm *q, u32 id, struct aqm_pkt *p, u32 fi, u32 hi, u32 now)
+ {
+ 	struct aqm_flow *f = &q->flow[fi % AQM_NFLOW];
+-	struct aqm_pkt *p = QP(q, id);
++	struct aqm_pkt *r = QP(q, id);
+ 
+ 	if (!(q->cfg->feat & F_HOSTS))
+ 		hi = 0;
+ 	hi %= AQM_NHOST;
+-	p->ts = now;
+ 	p->next = NONE;
+ 	p->flags &= ~PF_MARK;
+ 	if ((p->flags & PF_ECN) == 1 || (p->flags & PF_ECN) == 3)
+ 		p->flags |= PF_L4S;
+ 	else
+ 		p->flags &= ~PF_L4S;
++	r->w0 = p->w0;
++	r->ts = now;
++	if (p->flags & PF_PACK)
++		r->ack = p->ack;
++	r->w3 = p->w3;
+ 	q->st.enq++;
+ 
+ 	/* ACK filter: an older pure ACK of the same flow at the tail is replaced by this one */
+@@ -290,7 +301,6 @@ void aqm_enqueue(struct aqm *q, u32 id, u32 fi, u32 hi, u32 now)
+ 			f->bytes += p->len;
+ 			f->bytes -= o->len;
+ 			note_fat(q, fi % AQM_NFLOW);
+-			o->next = NONE;
+ 			q->st.backlog++;	/* drop() takes the replaced one off again */
+ 			drop(q, t, DR_ACK);
+ 			return;
+@@ -338,10 +348,10 @@ static u32 control_law(const struct aqm_cfg *c, u32 t, u32 count)
+ 	return t + c->law[count < AQM_CTAB ? count : AQM_CTAB - 1];
+ }
+ 
+-static s32 should_drop(struct aqm *q, struct aqm_flow *f, u32 id, u32 now)
++static s32 should_drop(struct aqm *q, struct aqm_flow *f, u32 now)
+ {
+ 	const struct aqm_cfg *c = q->cfg;
+-	u32 sojourn = now - QP(q, id)->ts;
++	u32 sojourn = now - q->cur.ts;
+ 
+ 	if (sojourn < c->target || f->bytes <= c->mtu) {	/* f->bytes: what is left behind it, as Linux */
+ 		f->first_above = 0;
+@@ -356,9 +366,9 @@ static s32 should_drop(struct aqm *q, struct aqm_flow *f, u32 id, u32 now)
+ 	return after_eq(now, f->first_above);
+ }
+ 
+-static s32 ecn_capable(struct aqm *q, u32 id)
++static s32 ecn_capable(struct aqm *q)
+ {
+-	return (q->cfg->feat & F_ECN) && (QP(q, id)->flags & PF_ECN);
++	return (q->cfg->feat & F_ECN) && (q->cur.flags & PF_ECN);
+ }
+ 
+ /* CoDel on one flow (RFC 8289 section 5.6, as Linux codel_dequeue()); NONE when the flow ran empty */
+@@ -372,23 +382,24 @@ static u32 codel_dequeue(struct aqm *q, struct aqm_flow *f, u32 now)
+ 		f->dropping = 0;
+ 		return NONE;
+ 	}
++	load(q, id);
+ 	/* L4S: step marking on the sojourn time, never a CoDel drop */
+-	if ((c->feat & F_L4S) && (QP(q, id)->flags & PF_L4S)) {
+-		if (now - QP(q, id)->ts > c->l4s_step && (QP(q, id)->flags & PF_ECN) != 3) {
+-			QP(q, id)->flags |= PF_MARK;
++	if ((c->feat & F_L4S) && (q->cur.flags & PF_L4S)) {
++		if (now - q->cur.ts > c->l4s_step && (q->cur.flags & PF_ECN) != 3) {
++			q->cur.flags |= PF_MARK;
+ 			q->st.mark_l4s++;
+ 		}
+ 		return id;
+ 	}
+-	d = should_drop(q, f, id, now);
++	d = should_drop(q, f, now);
+ 	if (f->dropping) {
+ 		if (!d) {
+ 			f->dropping = 0;
+ 		} else {
+ 			while (f->dropping && after_eq(now, f->drop_next)) {
+ 				f->count++;
+-				if (ecn_capable(q, id)) {
+-					QP(q, id)->flags |= PF_MARK;
++				if (ecn_capable(q)) {
++					q->cur.flags |= PF_MARK;
+ 					q->st.mark_codel++;
+ 					f->drop_next = control_law(c, f->drop_next, f->count);
+ 					return id;
+@@ -399,7 +410,8 @@ static u32 codel_dequeue(struct aqm *q, struct aqm_flow *f, u32 now)
+ 					f->dropping = 0;
+ 					return NONE;
+ 				}
+-				if (!should_drop(q, f, id, now))
++				load(q, id);
++				if (!should_drop(q, f, now))
+ 					f->dropping = 0;
+ 				else
+ 					f->drop_next = control_law(c, f->drop_next, f->count);
+@@ -408,12 +420,14 @@ static u32 codel_dequeue(struct aqm *q, struct aqm_flow *f, u32 now)
+ 	} else if (d) {
+ 		u32 delta;
+ 
+-		if (ecn_capable(q, id)) {
+-			QP(q, id)->flags |= PF_MARK;
++		if (ecn_capable(q)) {
++			q->cur.flags |= PF_MARK;
+ 			q->st.mark_codel++;
+ 		} else {
+ 			drop(q, id, DR_CODEL);
+ 			id = pop(q, f);
++			if (id != NONE)
++				load(q, id);
+ 		}
+ 		f->dropping = 1;
+ 		delta = (u32)f->count - f->lastcount;
+@@ -469,12 +483,12 @@ u32 aqm_dequeue(struct aqm *q, u32 now)
+ 				f->list = 0;
+ 			continue;
+ 		}
+-		f->deficit -= QP(q, id)->len;
+-		h->deficit -= QP(q, id)->len;
++		f->deficit -= q->cur.len;
++		h->deficit -= q->cur.len;
+ 		q->st.backlog--;
+ 		q->st.deq++;
+-		q->st.deq_bytes += QP(q, id)->len;
+-		soj = now - QP(q, id)->ts;
++		q->st.deq_bytes += q->cur.len;
++		soj = now - q->cur.ts;
+ 		if (soj > q->st.sojourn_max)
+ 			q->st.sojourn_max = soj;
+ 		q->st.sojourn_sum += soj >> 8;
+@@ -490,6 +504,7 @@ u32 aqm_flush_one(struct aqm *q)
+ 	for (i = 0; i < AQM_NFLOW; i++) {
+ 		id = pop(q, &q->flow[i]);
+ 		if (id != NONE) {
++			q->cur.w3 = QP(q, id)->w3;
+ 			q->st.backlog--;
+ 			return id;
+ 		}
+diff --git a/aqm.h b/aqm.h
+index fc76b9e..949ced6 100644
+--- a/aqm.h
++++ b/aqm.h
+@@ -40,14 +40,28 @@ typedef unsigned char u8;
+ #define DR_ACK		2
+ #define DR_OVLD		3	/* overload signal as a drop (F_OVLD_DROP), counted in mark_over */
+ 
++/*
++ * The record of a queued frame. With DRAM buffers the records lie in the packet SRAM, where a read costs a core about
++ * 33 cycles whatever its size, so the engine moves whole words and each of them once per frame.
++ */
+ struct aqm_pkt {
+-	u16 next;
+-	u16 len;
++	union {
++		struct {
++			u16 next;
++			u16 len;
++		};
++		u32 w0;
++	};
+ 	u32 ts;		/* enqueue time */
+-	u32 ack;	/* TCP ack number of a pure ACK */
+-	u16 sig;	/* flow signature (FOE hash ^ ports), ACK filter only */
+-	u8 flags;
+-	u8 tx;		/* opaque for the caller (final port, QID) */
++	u32 ack;	/* TCP ack number of a pure ACK; not valid without PF_PACK */
++	union {
++		struct {
++			u16 sig;	/* flow signature (FOE hash ^ ports), ACK filter only */
++			u8 flags;
++			u8 tx;		/* opaque for the caller (final port, QID) */
++		};
++		u32 w3;
++	};
+ };
+ 
+ struct aqm_flow {
+@@ -98,6 +112,7 @@ struct aqm {
+ 	struct aqm_pkt pkt[AQM_NPKT];	/* the records, unless aqm_pool() put them elsewhere */
+ 	unsigned char *pbase;		/* record of packet id at pbase + (id << pshift) */
+ 	u32 pshift, npkt;
++	struct aqm_pkt cur;		/* copy of the record of the frame aqm_dequeue() returned last */
+ 	struct aqm_flow flow[AQM_NFLOW];
+ 	struct aqm_host host[AQM_NHOST];
+ 	u16 hhead, htail;
+@@ -115,12 +130,15 @@ struct aqm {
+ 
+ void aqm_cfg_law(struct aqm_cfg *c);
+ void aqm_init(struct aqm *q, const struct aqm_cfg *c, u32 ackf, void (*drop)(void *, u32, u32), void *ctx);
+-/* the caller fills pkt[id].len, .flags, .ack, .sig, .tx first */
+ void aqm_pool(struct aqm *q, void *base, u32 shift, u32 n);
+-void aqm_enqueue(struct aqm *q, u32 id, u32 flow, u32 host, u32 now);
+-/* next frame to send, or AQM_NONE; PF_MARK set in its flags when it must leave with CE */
++/* the caller fills p->len, .flags, .ack (with PF_PACK), .sig and .tx; the rest of *p is overwritten */
++void aqm_enqueue(struct aqm *q, u32 id, struct aqm_pkt *p, u32 flow, u32 host, u32 now);
++/*
++ * next frame to send, or AQM_NONE; its record is in q->cur until the next call of one of these functions, PF_MARK set
++ * in the flags when it must leave with CE
++ */
+ u32 aqm_dequeue(struct aqm *q, u32 now);
+-/* everything still queued, without AQM (stop) */
++/* everything still queued, without AQM (stop); q->cur as above, but without the time */
+ u32 aqm_flush_one(struct aqm *q);
+ 
+ /*
+diff --git a/test/test.c b/test/test.c
+index eb4aa9d..ba5f569 100644
+--- a/test/test.c
++++ b/test/test.c
+@@ -47,12 +47,9 @@ static void setup(u32 feat, u32 cap, u32 ackf)
+ 
+ static void put(u32 id, u32 flow, u32 host, u32 len, u32 flags, u32 now)
+ {
+-	QP(&Q, id)->len = len;
+-	QP(&Q, id)->flags = flags;
+-	QP(&Q, id)->ack = 0;
+-	QP(&Q, id)->sig = flow;
+-	QP(&Q, id)->tx = 0;
+-	aqm_enqueue(&Q, id, flow, host, now);
++	struct aqm_pkt p = { .len = len, .sig = flow, .flags = flags };
++
++	aqm_enqueue(&Q, id, &p, flow, host, now);
+ }
+ 
+ static void t_law(void)
+@@ -153,7 +150,7 @@ static void t_codel(int ecn)
+ 			u32 before = ndropped;
+ 
+ 			out = aqm_dequeue(&Q, now);
+-			if (out != AQM_NONE && (QP(&Q, out)->flags & PF_MARK)) {
++			if (out != AQM_NONE && (Q.cur.flags & PF_MARK)) {
+ 				nmark++;
+ 				if (!first)
+ 					first = t;
+@@ -190,21 +187,19 @@ static void t_l4s(void)
+ 	put(2, 9, 1, 1514, 1, 0);
+ 	put(3, 9, 1, 1514, 3, 0);
+ 	out = aqm_dequeue(&Q, 500 * MHZ);
+-	CHECK(out == 1 && !(QP(&Q, 1)->flags & PF_MARK), "below step: no mark");
++	CHECK(out == 1 && !(Q.cur.flags & PF_MARK), "below step: no mark");
+ 	out = aqm_dequeue(&Q, 1500 * MHZ);
+-	CHECK(out == 2 && (QP(&Q, 2)->flags & PF_MARK), "above step: mark");
++	CHECK(out == 2 && (Q.cur.flags & PF_MARK), "above step: mark");
+ 	out = aqm_dequeue(&Q, 200000 * MHZ);
+-	CHECK(out == 3 && !(QP(&Q, 3)->flags & PF_MARK) && Q.st.drop_codel == 0, "CE stays, no drop");
++	CHECK(out == 3 && !(Q.cur.flags & PF_MARK) && Q.st.drop_codel == 0, "CE stays, no drop");
+ 	CHECK(Q.st.mark_l4s == 1, "l4s marks %u", Q.st.mark_l4s);
+ }
+ 
+ static void putack(u32 id, u32 flow, u32 sig, u32 ack, u32 pack)
+ {
+-	QP(&Q, id)->len = 66;
+-	QP(&Q, id)->flags = pack ? PF_PACK : 0;
+-	QP(&Q, id)->ack = ack;
+-	QP(&Q, id)->sig = sig;
+-	aqm_enqueue(&Q, id, flow, 1, 0);
++	struct aqm_pkt p = { .len = 66, .ack = ack, .sig = sig, .flags = pack ? PF_PACK : 0 };
++
++	aqm_enqueue(&Q, id, &p, flow, 1, 0);
+ }
+ 
+ static void t_ackf(void)
+@@ -297,7 +292,8 @@ static void t_overfat(void)
+ 		} else {
+ 			id = aqm_dequeue(&Q, i);
+ 			if (id != AQM_NONE) {
+-				bytes[QP(&Q, id)->sig] -= QP(&Q, id)->len;
++				bad += Q.cur.w3 != QP(&Q, id)->w3 || Q.cur.len != QP(&Q, id)->len;
++				bytes[Q.cur.sig] -= Q.cur.len;
+ 				freel[nf++] = id;
+ 			}
+ 		}
+@@ -309,6 +305,7 @@ static void t_overfat(void)
+ /* a longer ACK that replaces one makes its flow longer too: the overflow has to see it */
+ static void t_overack(void)
+ {
++	struct aqm_pkt p = { .len = 114, .ack = 2, .flags = PF_PACK };
+ 	u32 i;
+ 
+ 	setup(31, 7, 1);
+@@ -320,11 +317,8 @@ static void t_overack(void)
+ 	for (i = 0; i < 4; i++)
+ 		put(i, 1, 1, 1000, 0, 0);
+ 	CHECK(ndropped == 1 && dropped[0] == 0, "first overflow drops the head of the longest flow");
+-	QP(&Q, 14)->len = 114;
+-	QP(&Q, 14)->flags = PF_PACK;
+-	QP(&Q, 14)->ack = 2;
+-	QP(&Q, 14)->sig = QP(&Q, 13)->sig;
+-	aqm_enqueue(&Q, 14, 2, 1, 0);
++	p.sig = QP(&Q, 13)->sig;
++	aqm_enqueue(&Q, 14, &p, 2, 1, 0);
+ 	put(20, 3, 1, 66, 0, 0);
+ 	CHECK(dropped[ndropped - 1] == 10, "the flow that grew by an ACK loses the frame, not %u", dropped[ndropped - 1]);
+ }
+@@ -346,7 +340,7 @@ static void t_overmark(void)
+ 	CHECK(Q.st.mark_over == 1 && !(QP(&Q, 100)->flags & PF_MARK), "thin flow marked: %u", Q.st.mark_over);
+ 	for (i = 0; i < 37; i++) {
+ 		out = aqm_dequeue(&Q, 1);
+-		if (out != AQM_NONE && (QP(&Q, out)->flags & PF_MARK))
++		if (out != AQM_NONE && (Q.cur.flags & PF_MARK))
+ 			marked++;
+ 	}
+ 	CHECK(marked == 1 && Q.nflows == 0 && Q.st.backlog == 0, "dequeued marks %u flows %u", marked, Q.nflows);
+@@ -399,7 +393,7 @@ static void t_overdrop(void)
+ 	/* serve until frame 1 (the guarded head of flow 1) has left; the next frame of flow 1 drops its new head */
+ 	for (i = 0; i < 4; i++) {
+ 		out = aqm_dequeue(&Q, 1);
+-		if (out != AQM_NONE && (QP(&Q, out)->flags & PF_MARK))
++		if (out != AQM_NONE && (Q.cur.flags & PF_MARK))
+ 			marked++;
+ 	}
+ 	CHECK(Q.flow[1].head != 1, "frame 1 still the head of flow 1");
+@@ -407,7 +401,7 @@ static void t_overdrop(void)
+ 	CHECK(Q.st.mark_over == 2 && dropreason[DR_OVLD] == 2, "after the head left: signals %u drops %u", Q.st.mark_over,
+ 	      dropreason[DR_OVLD]);
+ 	while ((out = aqm_dequeue(&Q, 1)) != AQM_NONE)
+-		if (QP(&Q, out)->flags & PF_MARK)
++		if (Q.cur.flags & PF_MARK)
+ 			marked++;
+ 	CHECK(marked == 0 && Q.st.backlog == 0 && Q.nflows == 0, "marks %u backlog %u flows %u", marked, Q.st.backlog,
+ 	      Q.nflows);
+diff --git a/tops.c b/tops.c
+index 3ab387c..b2e6ea3 100644
+--- a/tops.c
++++ b/tops.c
+@@ -662,7 +662,8 @@ static void rx_core(u32 c, u32 *wl)
+ 					/* the IP header's offset (14, 18 or 22) in flags 7:6, for the scheduler's CE marks */
+ 					wrp(e + 8, m.flags | (m.l3 ? ((m.l3 - 14u) / 4) << 6 : 0) | (dest << 8) |
+ 						   (((w3 >> 8) & 0xf) << 12) | (byp ? E_BYP : 0) | (seq[k] << E_SEQ));
+-					wrp(e + 12, m.ack);
++					if (m.flags & PF_PACK)
++						wrp(e + 12, m.ack);
+ 					qh[dir]++;
+ 					if (dir)
+ 						down++;
+@@ -901,8 +902,8 @@ static void sched_core(u32 core, u32 d, u32 *wl)
+ 				nxt[c] = rdp(RXQ(c, d) + (rt[c] % QN) * 16 + 8);
+ 		}
+ 		for (got = 0;; got++) {
+-			u32 e, w0, w1, w2, ack, id, tx, qid;
+-			struct aqm_pkt *p;
++			u32 e, w0, w1, w2, id, tx, qid;
++			struct aqm_pkt p;
+ 
+ 			c = order ? came_first(nxt[0], nxt[1]) : rt[0] == h[0];
+ 			if (rt[c] == h[c])	/* nothing left, or the core with the next frame is not done with it */
+@@ -911,7 +912,8 @@ static void sched_core(u32 core, u32 d, u32 *wl)
+ 			w0 = rdp(e);
+ 			w1 = rdp(e + 4);
+ 			w2 = nxt[c];
+-			ack = rdp(e + 12);
++			if (w2 & PF_PACK)
++				p.ack = rdp(e + 12);
+ 			rt[c]++;
+ 			nxt[c] = rt[c] != h[c] ? rdp(RXQ(c, d) + (rt[c] % QN) * 16 + 8) : upto[c];
+ 			id = w0 & 0xffff;
+@@ -939,13 +941,9 @@ static void sched_core(u32 core, u32 d, u32 *wl)
+ 				byp++;
+ 				continue;
+ 			}
+-			p = QP(q, id);
+-			p->len = w0 >> 16;
+-			p->flags = w2;
+-			p->ack = ack;
+-			p->sig = w1 >> 16;
+-			p->tx = tx;
+-			aqm_enqueue(q, id, w1 & 0xff, (w1 >> 8) & 0xff, now);
++			p.w0 = w0;
++			p.w3 = w1 >> 16 | (w2 & 0xff) << 16 | tx << 24;
++			aqm_enqueue(q, id, &p, w1 & 0xff, (w1 >> 8) & 0xff, now);
+ 		}
+ 		wr(RXQ_T(0, d), rt[0]);
+ 		wr(RXQ_T(1, d), rt[1]);
+@@ -971,18 +969,18 @@ static void sched_core(u32 core, u32 d, u32 *wl)
+ 			id = aqm_dequeue(q, now);
+ 			if (id == AQM_NONE)
+ 				break;
+-			if (QP(q, id)->flags & PF_MARK) {
++			if (q->cur.flags & PF_MARK) {
+ 				/* on the head copy in DRAM mode, which then goes back over the frame's head */
+-				set_ce(HDR(id), 14 + 4 * (QP(q, id)->flags >> 6), QP(q, id)->flags & PF_V6);
++				set_ce(HDR(id), 14 + 4 * (q->cur.flags >> 6), q->cur.flags & PF_V6);
+ 				if (POOL->dram && hp_copy(HDR(id), PKT(id), WBLEN))
+ 					hperr++;
+ 			}
+ 			e = TXQ(d) + (th % QN) * 8;
+-			wrp(e, id | ((u32)QP(q, id)->len << 16));
+-			wrp(e + 4, QP(q, id)->tx);
++			wrp(e, id | ((u32)q->cur.len << 16));
++			wrp(e + 4, q->cur.tx);
+ 			th++;
+ 			sent++;
+-			pacer_sent(&pc, QP(q, id)->len + oh);
++			pacer_sent(&pc, q->cur.len + oh);
+ 		}
+ 		if (q->st.backlog && !pacer_may_send(&pc))
+ 			pacewait++;
+@@ -1024,8 +1022,8 @@ static void sched_core(u32 core, u32 d, u32 *wl)
+ 		if (id == AQM_NONE)
+ 			break;
+ 		e = TXQ(d) + (th % QN) * 8;
+-		wr(e, id | ((u32)QP(q, id)->len << 16));
+-		wr(e + 4, QP(q, id)->tx);
++		wr(e, id | ((u32)q->cur.len << 16));
++		wr(e + 4, q->cur.tx);
+ 		th++;
+ 		memw();
+ 		wr(TXQ_H(d), th);
+-- 
+2.43.0
+

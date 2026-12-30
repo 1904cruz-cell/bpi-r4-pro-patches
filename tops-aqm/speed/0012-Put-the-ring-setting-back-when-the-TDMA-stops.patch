@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 13:02:56 +0000
+Subject: [PATCH 12/12] Put the ring setting back when the TDMA stops
+
+start() sets bit 6 of NETSYS 0x162c so that the hardware fills all four RX
+rings, and nothing cleared it again. A program loaded later that expects
+frames in ring 0 alone then ran with four rings until the next reboot.
+
+Clear the bit in tdma_stop(). The other two bits start() sets are set
+after a reset already (0x1b2).
+
+It has run on a BPI-R4 Pro 8X since, as part of our version with all these
+patches and more.
+
+Written with an AI assistant (Claude).
+
+Signed-off-by: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+---
+ tops.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/tops.c b/tops.c
+index 863dff2..7d474b6 100644
+--- a/tops.c
++++ b/tops.c
+@@ -1113,6 +1113,7 @@ static u32 tdma_stop(void)
+ 	err |= wait_clear(WRBK_TX, WRBK_BUSY, 10000) << 4;
+ 	err |= wait_clear(WRBK_RX, WRBK_BUSY, 10000) << 5;
+ 	clrb(GLO_CFG, 1u << 24);	/* LB_MODE */
++	clrb(TDMA_RX_CFG, 1u << 6);	/* back to the reset value: a program that serves ring 0 alone may come next */
+ 	memw();
+ 	return err;
+ }
+-- 
+2.43.0
+

@@ -1,0 +1,273 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 13:02:55 +0000
+Subject: [PATCH 10/12] Leave out what the RX cores do not need for every frame
+
+Three things cost time on every frame and are only there to be looked at,
+or are done twice:
+
+- the descriptor words kept for the host (statistics words 10 to 22): up to
+  six reads and five writes in L2. Take them from every 64th frame.
+- the check of the head copy (DRAM buffers) read two words that classify()
+  reads again, about 33 cycles each. Read them through the same cache.
+- the port mask was read from L2 for each frame, the tails of return rings
+  were written back in rounds that took nothing from them.
+
+Counted in an emulator for this and the previous patch together, per
+frame: 578 instead of 717 instructions, 7 instead of 8 reads in the packet
+SRAM and 10 instead of 13 in L2 with SRAM buffers; 668 instead of 817, 8
+instead of 11 and 9 instead of 12 with DRAM buffers.
+
+The counts and the runs on a BPI-R4 Pro 8X, as part of our version with all
+these patches and more, are from before v0.1.6. With its padding of short
+frames head_fits() is in parse.h and now takes the frame with its word
+cache. In this form it is only built and tested on the host.
+
+Written with an AI assistant (Claude).
+
+Signed-off-by: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+---
+ parse.h     |  6 ++---
+ test/test.c | 19 +++++++++++----
+ tops.c      | 68 ++++++++++++++++++++++++++++++-----------------------
+ 3 files changed, 55 insertions(+), 38 deletions(-)
+
+diff --git a/parse.h b/parse.h
+index 475608e..38bc8ee 100644
+--- a/parse.h
++++ b/parse.h
+@@ -221,14 +221,14 @@ static inline void set_ce(u32 base, u32 l3, u32 v6)
+ }
+ 
+ /* does the IPv4 total length fit the frame length? Up to the Ethernet minimum a frame may be longer than its packet */
+-static inline u32 head_fits(u32 h, u32 len)
++static inline u32 head_fits(struct frame *f)
+ {
+-	u32 w3 = rdw(h + 12), w4 = rdw(h + 16), tot;
++	u32 w3 = fw(f, 3), w4 = fw(f, 4), tot;		/* classify() needs them too */
+ 
+ 	if ((w3 & 0xffff) != 0x0008)		/* EtherType bytes 12-13 not 0x0800 */
+ 		return 1;
+ 	tot = ((w4 & 0xff) << 8) | ((w4 >> 8) & 0xff);
+-	return tot + 14 == len || (len <= MINTX && tot + 14 < len);
++	return tot + 14 == f->len || (f->len <= MINTX && tot + 14 < f->len);
+ }
+ 
+ /* zeros from byte len up to MINTX of the frame at base */
+diff --git a/test/test.c b/test/test.c
+index 8998739..5de5b81 100644
+--- a/test/test.c
++++ b/test/test.c
+@@ -611,6 +611,13 @@ static void t_pacer(u32 kbps, u32 step)
+ 	      "pacer %u kbit/s, every %u cycles: %u frames in 1 s, want %.1f", kbps, step, frames, want);
+ }
+ 
++static u32 fits(u32 base, u32 len)
++{
++	struct frame f = { base, len, 0, { 0 } };
++
++	return head_fits(&f);
++}
++
+ /*
+  * Frames below the Ethernet minimum, as the PPE hands them over: a 60 byte frame without its VLAN tag has 56 bytes.
+  * A TCP ACK, UDP with 0 to 20 bytes and TCP with 1 to 9 bytes of data, each at the length of its packet and with
+@@ -619,16 +626,18 @@ static void t_pacer(u32 kbps, u32 step)
+ static void short_one(u32 base, u32 pkt, u32 len)
+ {
+ 	u32 i, tot = 0, end = len < MINTX ? MINTX : len;
++	struct frame f = { base, len, 0, { 0 } };	/* one for all steps, as in rx_core() */
+ 	unsigned char was[80];
+ 	struct meta a, b;
+ 
+ 	for (i = len; i < 80; i++)
+ 		mem[base + i] = 0xa5;		/* what an earlier frame left in the buffer */
+ 	memcpy(was, mem + base, 80);
+-	CHECK(len >= MINRX && head_fits(base, len), "short frame accepted: packet %u length %u", pkt, len);
++	CHECK(len >= MINRX && head_fits(&f), "short frame accepted: packet %u length %u", pkt, len);
+ 	parse_one(base, len, 0, 0, &a);
+ 	pad_head(base, len);
+-	parse_one(base, end, 0, 0, &b);
++	f.len = end;
++	classify(&f, 0, 0, 0x1abc, &b);
+ 	for (i = len; i < end; i++)
+ 		tot += mem[base + i];
+ 	CHECK(!memcmp(was, mem + base, len), "frame unchanged up to its length %u", len);
+@@ -651,10 +660,10 @@ static void t_short(void)
+ 		}
+ 	/* a head that does not belong to the frame is still found */
+ 	build(base, 0, 0, 0, 6, 0x10, 1000, 0, 0);
+-	CHECK(!head_fits(base, 56) && !head_fits(base, 60) && !head_fits(base, 1514), "stale head, IP length %u", 1040);
+-	CHECK(head_fits(base, 1054), "long frame, length %u", 1054);
++	CHECK(!fits(base, 56) && !fits(base, 60) && !fits(base, 1514), "stale head, IP length %u", 1040);
++	CHECK(fits(base, 1054), "long frame, length %u", 1054);
+ 	build(base, 0, 0, 0, 6, 0x10, 0, 0, 0);
+-	CHECK(!head_fits(base, 1514) && !head_fits(base, 53), "short head for a long frame, IP length %u", 40);
++	CHECK(!fits(base, 1514) && !fits(base, 53), "short head for a long frame, IP length %u", 40);
+ }
+ 
+ int main(void)
+diff --git a/tops.c b/tops.c
+index 3f33814..70f8bcc 100644
+--- a/tops.c
++++ b/tops.c
+@@ -208,9 +208,8 @@ static inline u32 ret_to(void)
+ 			 RETQ(c, p) + ((n) % QN) * 4u)
+ #define RXINFO_L2(id)	(0x0983c800u + ((id) < NPKTBUF ? (id) : 0) * 20u)	/* 682 buffers: up to 0x0983fd48 */
+ #define RXINFO(id)	(POOL->dram ? DINFO + ((id) & (DNID - 1)) * 20u : RXINFO_L2(id))	/* w2, w4, w5, w6, w7 */
+-#define INFO_PORT(p)	(CFG->info_ports & (1u << (p)))
+-#define S_RX_INFO	16	/* words 16-20 of STATS(c): RX w2, w4, w5, w6, w7 of the last frame for an info port */
+-#define S_RX_W2UP	21	/* RX words 2 and 3 of the last upload frame (where tops_entry shows) */
++#define S_RX_INFO	16	/* words 16-20 of STATS(c): RX w2, w4, w5, w6, w7 of a recent frame for an info port */
++#define S_RX_W2UP	21	/* RX words 2 and 3 of the same upload frame (where tops_entry shows) */
+ #define S_RX_W3UP	22
+ #define S_RX_HPERR	23	/* DRAM mode: head copies (HPDMA) not done in time: frame dropped */
+ #define S_RX_LATE	24	/* frames that arrived after the stop: dropped, buffer posted again */
+@@ -442,7 +441,7 @@ static inline void post_rx(u32 d, u32 buf)
+ #define S_RX_NONIP	7
+ #define S_RX_LOOPS	8
+ #define S_RX_PACK	9
+-#define S_RX_W4UP	10	/* RX words 4-7 of the last upload frame and word 4 of the last download frame */
++#define S_RX_W4UP	10	/* RX words 4-7 of a recent upload frame (every 64th) and word 4 of a download frame */
+ #define S_RX_W4DN	11
+ #define S_RX_W7UP	12
+ #define S_RX_W5UP	13
+@@ -485,16 +484,17 @@ static void wait_go(u32 core, u32 *wl)
+  * against a copy that runs ahead of the frame's data in DRAM (the TDMA's DDONE in L2 before its data in DRAM), which
+  * the write-back of a mark would turn into a broken frame; it has not found one in about 10 M frames. 0: copied.
+  */
+-static u32 head_get(u32 id, u32 len, u32 *stale, u32 *fixed)
++static inline u32 head_get(u32 id, struct frame *f, u32 *stale, u32 *fixed)
+ {
+-	if (hp_copy(PKT(id), HDR(id), HDRLEN))
++	if (hp_copy(PKT(id), f->base, HDRLEN))
+ 		return 1;
+-	if (head_fits(HDR(id), len))
++	if (head_fits(f))
+ 		return 0;
+ 	(*stale)++;
+-	if (hp_copy(PKT(id), HDR(id), HDRLEN))
++	f->have = 0;
++	if (hp_copy(PKT(id), f->base, HDRLEN))
+ 		return 1;
+-	if (head_fits(HDR(id), len))
++	if (head_fits(f))
+ 		(*fixed)++;
+ 	return 0;
+ }
+@@ -555,8 +555,11 @@ static void rx_core(u32 c, u32 *wl)
+ 		for (p = 0; p < 4; p++) {
+ 			u32 h = rd(RET_H(c, p));
+ 
++			if (rt[p] == h)
++				continue;
++			memw();
+ 			while (rt[p] != h) {
+-				u32 r = rd(RETE(c, p, rt[p]));
++				u32 r = rdp(RETE(c, p, rt[p]));
+ 
+ 				if (r < pl->nbuf + NINJ && nf < DNID)
+ 					freel[nf++] = r;
+@@ -565,7 +568,7 @@ static void rx_core(u32 c, u32 *wl)
+ 			wr(RET_T(c, p), rt[p]);
+ 		}
+ 		{
+-			u32 order = rd(C_ORDER), n, took[2] = { 0, 0 };
++			u32 order = rd(C_ORDER), info = CFG->info_ports, n, took[2] = { 0, 0 };
+ 
+ 			for (n = 0; n < 16; n++) {
+ 				u32 d, w1, w2, w3, buf, len, dest, dir, e, byp;
+@@ -607,6 +610,9 @@ static void rx_core(u32 c, u32 *wl)
+ 				 * anything else (LAN to LAN) goes through unpaced, without AQM (download core)
+ 				 */
+ 				dir = dest == wan ? 0 : 1;
++				f.base = HDR(id);
++				f.len = len;
++				f.have = 0;
+ 				byp = dest != wan && ((rdp(d + 16) >> 16) & 0xf) != wan;
+ 				if (!(w1 & D_LS0) || len > BUFSZ || len < MINRX) {
+ 					big++;
+@@ -618,20 +624,18 @@ static void rx_core(u32 c, u32 *wl)
+ 				} else if (!nf) {
+ 					nofree++;
+ 					post_rx(d, buf);
+-				} else if (pl->dram && head_get(id, len, &stale, &stalefix)) {
++				} else if (pl->dram && head_get(id, &f, &stale, &stalefix)) {
+ 					hperr++;		/* the head did not arrive: frame dropped */
+ 					post_rx(d, buf);
+ 				} else if (len < MINTX && pad_frame(id, len)) {
+ 					hperr++;		/* the padding did not arrive: frame dropped */
+ 					post_rx(d, buf);
+ 				} else {
+-					if (len < MINTX) {
++					if (len < MINTX) {	/* the words kept in f so far lie before the padding */
+ 						len = MINTX;
++						f.len = len;
+ 						padded++;
+ 					}
+-					f.base = HDR(id);
+-					f.len = len;
+-					f.have = 0;
+ 					{
+ 						/*
+ 						 * the device the kernel stamped into the entry (tops_entry, 2-63), in RX w2 5:0:
+@@ -645,7 +649,7 @@ static void rx_core(u32 c, u32 *wl)
+ 						nonip++;
+ 					if (m.flags & PF_PACK)
+ 						pack++;
+-					if (INFO_PORT(dest)) {
++					if (info & (1u << dest)) {
+ 						u32 w4 = rdp(d + 16), w5 = rdp(d + 20), w6 = rdp(d + 24), w7 = rdp(d + 28);
+ 
+ 						wrp(RXINFO(id), w2);
+@@ -653,11 +657,13 @@ static void rx_core(u32 c, u32 *wl)
+ 						wrp(RXINFO(id) + 8, w5);
+ 						wrp(RXINFO(id) + 12, w6);
+ 						wrp(RXINFO(id) + 16, w7);
+-						wrp(st + 4 * S_RX_INFO, w2);
+-						wrp(st + 4 * (S_RX_INFO + 1), w4);
+-						wrp(st + 4 * (S_RX_INFO + 2), w5);
+-						wrp(st + 4 * (S_RX_INFO + 3), w6);
+-						wrp(st + 4 * (S_RX_INFO + 4), w7);
++						if (!(frames & 63)) {	/* for a look from the host, not for every frame */
++							wrp(st + 4 * S_RX_INFO, w2);
++							wrp(st + 4 * (S_RX_INFO + 1), w4);
++							wrp(st + 4 * (S_RX_INFO + 2), w5);
++							wrp(st + 4 * (S_RX_INFO + 3), w6);
++							wrp(st + 4 * (S_RX_INFO + 4), w7);
++						}
+ 					}
+ 					e = RXQ(c, dir) + (qh[dir] % QN) * 16;
+ 					wrp(e, id | (len << 16));
+@@ -668,18 +674,20 @@ static void rx_core(u32 c, u32 *wl)
+ 					if (m.flags & PF_PACK)
+ 						wrp(e + 12, m.ack);
+ 					qh[dir]++;
++					if (!((dir ? down : up) & 63)) {
++						w4s[dir] = rdp(d + 16);
++						w7s[dir] = rdp(d + 28);
++						if (!dir) {
++							w5u = rdp(d + 20);
++							w6u = rdp(d + 24);
++							w2u = w2;
++							w3u = w3;
++						}
++					}
+ 					if (dir)
+ 						down++;
+ 					else
+ 						up++;
+-					w4s[dir] = rdp(d + 16);
+-					w7s[dir] = rdp(d + 28);
+-					if (!dir) {
+-						w5u = rdp(d + 20);
+-						w6u = rdp(d + 24);
+-						w2u = w2;
+-						w3u = w3;
+-					}
+ 					frames++;
+ 					bytes += len;
+ 					id = freel[--nf];
+-- 
+2.43.0
+

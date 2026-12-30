@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 13:02:54 +0000
+Subject: [PATCH 03/12] Read header fields by words, not by bytes
+
+classify() puts every 16- and 32-bit header field together from single bytes,
+and each byte goes through the check whether its word was read already. Take
+the field out of the one or two words it is in. The words read from the frame
+stay the same.
+
+Instructions of the RX core per 1514-byte TCP frame to the WLAN (qemu-xtensa,
+dc233c): 872 before, 758 after with DRAM buffers, 781 and 662 with SRAM ones.
+
+The new test t_fields compares both helpers with the bytes at every offset.
+
+It has run on a BPI-R4 Pro 8X since, as part of our version with all these
+patches and more. What it does alone was only measured as said above.
+
+Written with an AI assistant (Claude).
+
+Signed-off-by: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+---
+ parse.h     | 13 +++++++++++--
+ test/test.c | 20 ++++++++++++++++++++
+ 2 files changed, 31 insertions(+), 2 deletions(-)
+
+diff --git a/parse.h b/parse.h
+index 00022d2..891c45e 100644
+--- a/parse.h
++++ b/parse.h
+@@ -51,12 +51,21 @@ static inline u32 fb(struct frame *f, u32 off)
+ 
+ static inline u32 fbe16(struct frame *f, u32 off)
+ {
+-	return (fb(f, off) << 8) | fb(f, off + 1);
++	u32 sh = (off & 3) * 8, v;
++
++	if (sh == 24)
++		return (fb(f, off) << 8) | fb(f, off + 1);
++	v = (fw(f, off >> 2) >> sh) & 0xffff;
++	return ((v & 0xff) << 8) | (v >> 8);
+ }
+ 
+ static inline u32 fbe32(struct frame *f, u32 off)
+ {
+-	return (fbe16(f, off) << 16) | fbe16(f, off + 2);
++	u32 sh = (off & 3) * 8, v = fw(f, off >> 2);
++
++	if (sh)
++		v = (v >> sh) | (fw(f, (off >> 2) + 1) << (32 - sh));
++	return __builtin_bswap32(v);
+ }
+ 
+ static inline u32 mix(u32 x)
+diff --git a/test/test.c b/test/test.c
+index a54a756..eb4aa9d 100644
+--- a/test/test.c
++++ b/test/test.c
+@@ -506,6 +506,25 @@ static void parse_one(u32 base, u32 len, u32 up, u32 te, struct meta *m)
+ 	classify(&f, up, te, 0x1abc, m);
+ }
+ 
++/* fields read by words give the same as by bytes, at every offset */
++static void t_fields(void)
++{
++	struct frame f = { 1024, 96, 0, { 0 } };
++	u32 i, bad = 0;
++
++	for (i = 0; i < 100; i++)
++		mem[1024 + i] = i * 167 + 13;
++	for (i = 0; i + 4 <= 96; i++) {
++		const unsigned char *b = mem + 1024 + i;
++
++		f.have = 0;
++		bad += fbe16(&f, i) != ((u32)b[0] << 8 | b[1]);
++		f.have = 0;
++		bad += fbe32(&f, i) != ((u32)b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3]);
++	}
++	CHECK(!bad, "%u fields wrong", bad);
++}
++
+ static void t_parse(void)
+ {
+ 	static const unsigned char ts[12] = { 1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 2 };
+@@ -661,6 +680,7 @@ int main(void)
+ 		t_overack();
+ 		t_overmark();
+ 		t_overdrop();
++		t_fields();
+ 		t_parse();
+ 		t_ce();
+ 		t_short();
+-- 
+2.43.0
+
