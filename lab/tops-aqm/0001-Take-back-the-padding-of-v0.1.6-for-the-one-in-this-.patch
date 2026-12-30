@@ -1,0 +1,254 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 17:44:44 +0000
+Subject: [PATCH 01/42] Take back the padding of v0.1.6 for the one in this
+ series
+
+v0.1.6 pads frames of 34 to 59 bytes. This series was written on v0.1.5
+and pads too, in "Take frames shorter than 60 bytes, and pad them": from
+14 bytes on, and to 64 bytes for GDM1, where the PPE puts a tag into the
+frame that the switch takes out again. The code around it differs, so go
+back to what was there before to keep the later patches as they ran.
+
+Do not stop between the two: frames below 60 bytes are dropped there.
+
+Signed-off-by: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+---
+ parse.h     | 21 --------------------
+ test/test.c | 56 -----------------------------------------------------
+ tops.c      | 40 ++++++++++++++------------------------
+ 3 files changed, 14 insertions(+), 103 deletions(-)
+
+diff --git a/parse.h b/parse.h
+index 38bc8ee..83965c5 100644
+--- a/parse.h
++++ b/parse.h
+@@ -9,9 +9,6 @@
+ 
+ #include "aqm.h"
+ 
+-#define MINRX	34	/* Ethernet and an IPv4 header: the shortest frame the PPE offloads */
+-#define MINTX	60	/* the shortest frame to hand to the hardware (without FCS) */
+-
+ #define PW	24	/* words kept: 96 bytes cover Ethernet + 2 VLAN tags + IPv6 + TCP with timestamps */
+ 
+ struct frame {
+@@ -220,22 +217,4 @@ static inline void set_ce(u32 base, u32 l3, u32 v6)
+ 	}
+ }
+ 
+-/* does the IPv4 total length fit the frame length? Up to the Ethernet minimum a frame may be longer than its packet */
+-static inline u32 head_fits(struct frame *f)
+-{
+-	u32 w3 = fw(f, 3), w4 = fw(f, 4), tot;		/* classify() needs them too */
+-
+-	if ((w3 & 0xffff) != 0x0008)		/* EtherType bytes 12-13 not 0x0800 */
+-		return 1;
+-	tot = ((w4 & 0xff) << 8) | ((w4 >> 8) & 0xff);
+-	return tot + 14 == f->len || (f->len <= MINTX && tot + 14 < f->len);
+-}
+-
+-/* zeros from byte len up to MINTX of the frame at base */
+-static inline void pad_head(u32 base, u32 len)
+-{
+-	for (; len < MINTX; len++)
+-		wb(base, len, 0);
+-}
+-
+ #endif
+diff --git a/test/test.c b/test/test.c
+index 5de5b81..afc67d5 100644
+--- a/test/test.c
++++ b/test/test.c
+@@ -611,61 +611,6 @@ static void t_pacer(u32 kbps, u32 step)
+ 	      "pacer %u kbit/s, every %u cycles: %u frames in 1 s, want %.1f", kbps, step, frames, want);
+ }
+ 
+-static u32 fits(u32 base, u32 len)
+-{
+-	struct frame f = { base, len, 0, { 0 } };
+-
+-	return head_fits(&f);
+-}
+-
+-/*
+- * Frames below the Ethernet minimum, as the PPE hands them over: a 60 byte frame without its VLAN tag has 56 bytes.
+- * A TCP ACK, UDP with 0 to 20 bytes and TCP with 1 to 9 bytes of data, each at the length of its packet and with
+- * the padding that is left of a 60 byte frame.
+- */
+-static void short_one(u32 base, u32 pkt, u32 len)
+-{
+-	u32 i, tot = 0, end = len < MINTX ? MINTX : len;
+-	struct frame f = { base, len, 0, { 0 } };	/* one for all steps, as in rx_core() */
+-	unsigned char was[80];
+-	struct meta a, b;
+-
+-	for (i = len; i < 80; i++)
+-		mem[base + i] = 0xa5;		/* what an earlier frame left in the buffer */
+-	memcpy(was, mem + base, 80);
+-	CHECK(len >= MINRX && head_fits(&f), "short frame accepted: packet %u length %u", pkt, len);
+-	parse_one(base, len, 0, 0, &a);
+-	pad_head(base, len);
+-	f.len = end;
+-	classify(&f, 0, 0, 0x1abc, &b);
+-	for (i = len; i < end; i++)
+-		tot += mem[base + i];
+-	CHECK(!memcmp(was, mem + base, len), "frame unchanged up to its length %u", len);
+-	CHECK(!tot, "zeros from %u to %u", len, end);
+-	CHECK(!memcmp(was + end, mem + base + end, 80 - end), "nothing written behind byte %u", end);
+-	CHECK(a.flow == b.flow && a.sig == b.sig && a.host == b.host && a.flags == b.flags && a.ack == b.ack,
+-	      "same class before and after the padding, length %u", len);
+-}
+-
+-static void t_short(void)
+-{
+-	u32 base = 2048, k, v, pkt;
+-
+-	for (k = 0; k < 31; k++)
+-		for (v = 0; v < 2; v++) {
+-			pkt = !k ? build(base, 0, 0, 0, 6, 0x10, 0, 0, 0) :
+-			      k < 22 ? build(base, 0, 0, 0, 17, 0, k - 1, 0, 0) :
+-				       build(base, 0, 0, 0, 6, 0x18, k - 21, 0, 0);
+-			short_one(base, pkt, v && pkt < 56 ? 56 : pkt);
+-		}
+-	/* a head that does not belong to the frame is still found */
+-	build(base, 0, 0, 0, 6, 0x10, 1000, 0, 0);
+-	CHECK(!fits(base, 56) && !fits(base, 60) && !fits(base, 1514), "stale head, IP length %u", 1040);
+-	CHECK(fits(base, 1054), "long frame, length %u", 1054);
+-	build(base, 0, 0, 0, 6, 0x10, 0, 0, 0);
+-	CHECK(!fits(base, 1514) && !fits(base, 53), "short head for a long frame, IP length %u", 40);
+-}
+-
+ int main(void)
+ {
+ 	for (slots = 0; slots < 2; slots++) {
+@@ -686,7 +631,6 @@ int main(void)
+ 		t_fields();
+ 		t_parse();
+ 		t_ce();
+-		t_short();
+ 		t_pacer(100, 1000);
+ 		t_pacer(1000, 1000);
+ 		t_pacer(12345, 1000);
+diff --git a/tops.c b/tops.c
+index 7d474b6..7cc16a4 100644
+--- a/tops.c
++++ b/tops.c
+@@ -217,7 +217,6 @@ static inline u32 ret_to(void)
+ #define S_RX_LATE	24	/* frames that arrived after the stop: dropped, buffer posted again */
+ #define S_RX_STALE	25	/* DRAM mode, IPv4: head copy whose IP length does not fit the frame length */
+ #define S_RX_STALEFIX	26	/* ... and a second copy that does: the first one ran ahead of the frame's data */
+-#define S_RX_PADDED	27	/* frames below 60 bytes, padded */
+ 
+ /* mailbox */
+ #ifdef MGMT
+@@ -337,7 +336,7 @@ static inline u32 rdw(u32 a)
+ static inline void wrw(u32 a, u32 v)
+ {
+ 	wr(a, v);
+-	memw();		/* set_ce() and pad_head() read the word again */
++	memw();		/* set_ce() reads the word again */
+ }
+ 
+ static void to_host(u32 core, u32 msg1, u32 msg2)
+@@ -438,7 +437,7 @@ static inline void post_rx(u32 d, u32 buf)
+ #define S_RX_BYTES	1
+ #define S_RX_UP		2
+ #define S_RX_DOWN	3
+-#define S_RX_BIG	4	/* more than one descriptor, longer than a buffer or below an IPv4 header: dropped */
++#define S_RX_BIG	4	/* more than one descriptor or longer than a buffer: dropped */
+ #define S_RX_QFULL	5	/* scheduler input full: dropped */
+ #define S_RX_NOFREE	6	/* no free buffer: dropped */
+ #define S_RX_NONIP	7
+@@ -487,6 +486,16 @@ static void wait_go(u32 core, u32 *wl)
+  * against a copy that runs ahead of the frame's data in DRAM (the TDMA's DDONE in L2 before its data in DRAM), which
+  * the write-back of a mark would turn into a broken frame; it has not found one in about 10 M frames. 0: copied.
+  */
++static inline u32 head_fits(struct frame *f)
++{
++	u32 w3 = fw(f, 3), w4 = fw(f, 4), tot;		/* classify() needs them too */
++
++	if ((w3 & 0xffff) != 0x0008)		/* EtherType bytes 12-13 not 0x0800 */
++		return 1;
++	tot = ((w4 & 0xff) << 8) | ((w4 >> 8) & 0xff);
++	return tot + 14 == f->len || (f->len == 60 && tot + 14 < 60);
++}
++
+ static inline u32 head_get(u32 id, struct frame *f, u32 *stale, u32 *fixed)
+ {
+ 	if (hp_copy(PKT(id), f->base, HDRLEN))
+@@ -502,16 +511,6 @@ static inline u32 head_get(u32 id, struct frame *f, u32 *stale, u32 *fixed)
+ 	return 0;
+ }
+ 
+-/*
+- * The PPE hands over frames below the Ethernet minimum: a 60 byte frame has 56 bytes once the PPE took its VLAN tag
+- * off. They go out with zeros up to 60 bytes, as they do in software. 0: padded.
+- */
+-static u32 pad_frame(u32 id, u32 len)
+-{
+-	pad_head(HDR(id), len);
+-	return POOL->dram ? hp_copy(HDR(id), PKT(id), WBLEN) : 0;
+-}
+-
+ #define FREEL		((u16 *)(DTCM + 0x400))
+ typedef char freel_fits[(0x400 + 2 * DNID <= 0x6800) ? 1 : -1];
+ 
+@@ -534,7 +533,6 @@ static void rx_core(u32 c, u32 *wl)
+ 	u32 base = c ? pl->own0 : 0, end = c ? pl->nbuf : pl->own0, qt[2] = { 0, 0 }, id, k, p, wan = CFG->wan_port;
+ 	u32 frames = 0, bytes = 0, up = 0, down = 0, big = 0, qfull = 0, nofree = 0, nonip = 0, loops = 0, pack = 0;
+ 	u32 w4s[2] = { 0, 0 }, w7s[2] = { 0, 0 }, w5u = 0, w6u = 0, w2u = 0, w3u = 0, hperr = 0, stale = 0, stalefix = 0;
+-	u32 padded = 0;
+ 	u32 seq[2], turn, late = 0, t_late = 0;		/* number of the next frame in each ring, and whose turn it is */
+ 	u32 rxn = pl->rxn;
+ 
+@@ -550,7 +548,7 @@ static void rx_core(u32 c, u32 *wl)
+ 	for (id = base + 2 * rxn; id < end; id++)
+ 		freel[nf++] = id;
+ 	wr(C_FREE(c), nf);
+-	for (k = 0; k <= S_RX_PADDED; k++)
++	for (k = 0; k <= S_RX_STALEFIX; k++)
+ 		wr(st + 4 * k, 0);
+ 	while (rd(C_STOP) < 1) {
+ 		loops++;
+@@ -618,7 +616,7 @@ static void rx_core(u32 c, u32 *wl)
+ 				f.len = len;
+ 				f.have = 0;
+ 				byp = dest != wan && ((rdp(d + 16) >> 16) & 0xf) != wan;
+-				if (!(w1 & D_LS0) || len > BUFSZ || len < MINRX) {
++				if (!(w1 & D_LS0) || len > BUFSZ || len < 60) {
+ 					big++;
+ 					post_rx(d, buf);		/* the same buffer again: frame dropped */
+ 				} else if (qh[dir] - qt[dir] >= QN - 1 && (qt[dir] = rd(RXQ_T(c, dir)),
+@@ -631,15 +629,7 @@ static void rx_core(u32 c, u32 *wl)
+ 				} else if (pl->dram && head_get(id, &f, &stale, &stalefix)) {
+ 					hperr++;		/* the head did not arrive: frame dropped */
+ 					post_rx(d, buf);
+-				} else if (len < MINTX && pad_frame(id, len)) {
+-					hperr++;		/* the padding did not arrive: frame dropped */
+-					post_rx(d, buf);
+ 				} else {
+-					if (len < MINTX) {	/* the words kept in f so far lie before the padding */
+-						len = MINTX;
+-						f.len = len;
+-						padded++;
+-					}
+ 					{
+ 						/*
+ 						 * the device the kernel stamped into the entry (tops_entry, 2-63), in RX w2 5:0:
+@@ -760,7 +750,6 @@ static void rx_core(u32 c, u32 *wl)
+ 			wr(st + 4 * S_RX_HPERR, hperr);
+ 			wr(st + 4 * S_RX_STALE, stale);
+ 			wr(st + 4 * S_RX_STALEFIX, stalefix);
+-			wr(st + 4 * S_RX_PADDED, padded);
+ 		}
+ 	}
+ 	wr(st + 4 * S_RX_FRAMES, frames);
+@@ -784,7 +773,6 @@ static void rx_core(u32 c, u32 *wl)
+ 	wr(st + 4 * S_RX_HPERR, hperr);
+ 	wr(st + 4 * S_RX_STALE, stale);
+ 	wr(st + 4 * S_RX_STALEFIX, stalefix);
+-	wr(st + 4 * S_RX_PADDED, padded);
+ 	/*
+ 	 * Stopped: report it, then keep the rings moving until the management core has turned the TDMA off (C_GO 0),
+ 	 * so that a frame that still arrives is dropped and its buffer posted again. A frame that came after the stop

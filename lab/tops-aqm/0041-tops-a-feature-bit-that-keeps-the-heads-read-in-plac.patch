@@ -1,0 +1,107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 08:12:04 +0000
+Subject: [PATCH 41/42] tops: a feature bit that keeps the heads read in place
+ across restarts
+
+Command 0x1f only holds until the program is loaded again. When the host's
+supervisor does that, after a watchdog or a reset of the frame engine, the
+RX cores go on with the copy, and nobody notices. The host cannot turn it
+on again without a stop, either.
+
+Bit 512 of the features (command 0x16) sets what 0x1f 1 sets. mtk-npu sends
+the features before every start, from its parameter aqm_features, and does
+not look at the bits. Without the bit, 0x16 leaves the setting of 0x1f as it
+is, and 0x1f still changes it by hand until the next 0x16 with the bit.
+
+A core that took an exception with the map on now turns the map on again
+right after the reload, and clears what it had noted about the exception.
+Keep the last one in words 108 to 111 of its DTCM.
+
+Signed-off-by: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+---
+ README.md |  4 ++--
+ aqm.h     |  1 +
+ tops.c    | 17 +++++++++++++----
+ 3 files changed, 16 insertions(+), 6 deletions(-)
+
+diff --git a/README.md b/README.md
+index 51d5df7..b2ee081 100644
+--- a/README.md
++++ b/README.md
+@@ -159,7 +159,7 @@ mtk-npu sends these to the management core. The reply is 0x300 + cmd.
+ | 0x11 / 0x12 | upload / download rate in kbps, at most 10000000 (0 = no pacing), also while running. The scheduler takes it over when it next writes its counters, word 15 of them is the rate in use |
+ | 0x13 / 0x14 | CoDel target / interval in us (default 5000 / 100000, the target is lowered as above) |
+ | 0x15 | L4S step in us (default 1000) |
+-| 0x16 | features: 1 ECN, 2 L4S, 4 ACK filter up, 8 ACK filter down, 16 per-host fairness, 32 drop instead of mark on upload (default 31), test: 128 a flow always takes the queue at its hash, 256 no part of the cap is promised to a direction |
++| 0x16 | features: 1 ECN, 2 L4S, 4 ACK filter up, 8 ACK filter down, 16 per-host fairness, 32 drop instead of mark on upload (default 31), test: 128 a flow always takes the queue at its hash, 256 no part of the cap is promised to a direction, 512 does the same as 0x1f 1 (without it 0x1f stays as it is) |
+ | 0x17 | QID for a final port: port << 8 \| QID (0xff = the entry's own) |
+ | 0x18 | cap: frames both directions may queue |
+ | 0x1a / 0x1b | info ports (default 0x2302) / bits of RX word 4 handed back to them |
+@@ -168,7 +168,7 @@ mtk-npu sends these to the management core. The reply is 0x300 + cmd.
+ | 0x27 | page aligned address below 4 GiB of the page with what the Wi-Fi chip is done with, 0 removes it (reply 0x10 while running, 0x11 for a bad address) |
+ | 0x28 | us that downloads to one Wi-Fi station may wait in the chip, also while running; 0 = only count (default). Bits 18:16: at least so many A-MPDUs, 0 = 3. Bit 19: the last of them by the station's share of the radio (reply 0x12 above 50000, 0x13 without the page) |
+ | 0x1e | test: bits 15:0: final ports whose frames go there without QDMA, also while running; 0 = none (default). For the Wi-Fi ports 8 and 9 with the page: when the WDMA ring of one is full, downloads to its stations wait, and frames from the LAN to them are dropped. Bit 17: only count that. Counters: S_SC_RING in tops.c |
+-| 0x1f | test, with the frames in DRAM, only while stopped: 1 = the RX cores read the head of a frame where it lies, through the core's data cache, without the copy into the packet SRAM (map.S); 3 = the same, and each head is compared with a copy made right after: the words the core kept and the line as its cache still holds it (as slow as with the copy; words 116 to 119 in the DTCM of RX core 0 and 1: heads compared, heads that differed, id and word of the last one, the bits that differed; padded frames are not compared); 0 = with the copy (default). State at the last start: word 8 there (1 on, 2 not possible); an exception of such a core: words 112 to 115, cleared when a core turns the map on. A core that takes an exception while it turns the map on never reports running, and the start fails with 0x200 |
++| 0x1f | test, with the frames in DRAM, only while stopped: 1 = the RX cores read the head of a frame where it lies, through the core's data cache, without the copy into the packet SRAM (map.S); 3 = the same, and each head is compared with a copy made right after: the words the core kept and the line as its cache still holds it (as slow as with the copy; words 116 to 119 in the DTCM of RX core 0 and 1: heads compared, heads that differed, id and word of the last one, the bits that differed; padded frames are not compared); 0 = with the copy (default). State at the last start: word 8 there (1 on, 2 not possible); an exception of such a core: words 112 to 115, cleared when a core turns the map on, and the last one that was cleared: words 108 to 111 (anything after power-on). A core that takes an exception while it turns the map on never reports running, and the start fails with 0x200 |
+ | 0x20 | start: TDMA set-up, a few frames of its own to find the ring that is next (reply 0x400 if one is lost), cores run, then TOPS LIVE to the host |
+ | 0x21 | stop: drain port 10, send what is queued, TDMA off (reply 0x4000: a core was not done in time, frames were dropped) |
+ | 0x22 | statistics into the management core's DTCM (words 0-127, listed in tops.c) |
+diff --git a/aqm.h b/aqm.h
+index e16932a..004de01 100644
+--- a/aqm.h
++++ b/aqm.h
+@@ -37,6 +37,7 @@ typedef unsigned char u8;
+ #define F_OVLD_DROP	64u	/* the overload signal drops the flow's head instead of marking it (with F_ECN off) */
+ #define F_SHARE_QUEUE	128u	/* a flow stays in the queue at its hash, even if another one is there */
+ #define F_SHARE_POOL	256u	/* no part of the pool is promised to a direction: tops.c */
++#define F_INPLACE	512u	/* command 0x16 sets what command 0x1f 1 sets: tops.c */
+ 
+ /* drop reasons (aqm.drop callback) */
+ #define DR_CODEL	0
+diff --git a/tops.c b/tops.c
+index 8667d34..cdf2e75 100644
+--- a/tops.c
++++ b/tops.c
+@@ -251,9 +251,11 @@ static inline u32 ret_to(void)
+  * Heads read in place (command 0x1f), in the RX core's own DTCM (debugfs mem, core 0 and 1): the state at the last
+  * start (pool.map: 0 not asked for, 1 on, 2 asked for but not possible). Frames that are padded (S_RX_SHORT) get a
+  * copy all the same. Words 112 to 115 hold an exception of a core that runs with the map: cause, pc, address, count
+- * (map.S); they are cleared when a core turns the map on, so that they outlive a reload by the host's watchdog.
++ * (map.S); they are cleared when a core turns the map on, so that they outlive a reload by the host's watchdog. With
++ * F_INPLACE the map is on again right after the reload: words 108 to 111 keep the last one that was cleared.
+  */
+ #define O_RX_MAP	8
++#define O_RX_OLDEXC	108
+ #define O_RX_EXC	112	/* EXC in map.S */
+ #define O_RX_CHK	116	/* command 0x1f 3: heads compared, heads that differed, place and difference of the last */
+ #define S_RX_LATE	24	/* frames that arrived after the stop: dropped, buffer posted again */
+@@ -540,10 +542,13 @@ static inline u32 map_ok(u32 a)
+ /* the vectors, the map and the cache ways on; 0: the core did not take them, and everything is as it was */
+ static u32 map_start(struct pool *p)
+ {
+-	u32 k;
++	u32 k, n = OUTW[O_RX_EXC + 3];
+ 
+-	for (k = 0; k < 4; k++)		/* what an exception of an earlier start or another image left there */
++	for (k = 0; k < 4; k++) {	/* what an exception of an earlier start or another image left there */
++		if (n)
++			OUTW[O_RX_OLDEXC + k] = OUTW[O_RX_EXC + k];
+ 		OUTW[O_RX_EXC + k] = 0;
++	}
+ 	p->vec = vecbase();
+ 	p->memctl = map_rsr(0);
+ 	p->cadis = map_rsr(1);
+@@ -2667,7 +2672,11 @@ static u32 command(u32 cmd, u32 arg)
+ 	case 0x13: CFG->target_us = arg; return 0;
+ 	case 0x14: CFG->interval_us = arg; return 0;
+ 	case 0x15: CFG->l4s_us = arg; return 0;
+-	case 0x16: CFG->feat = arg; return 0;
++	case 0x16:
++		CFG->feat = arg;
++		if (arg & F_INPLACE)	/* the host sends this one at every start, also when its supervisor starts us again */
++			CFG->inplace = 1;
++		return 0;
+ 	case 0x17: CFG->qid[(arg >> 8) & 0xf] = arg & 0xff; return 0;
+ 	case 0x18: CFG->cap_req = arg > 3200 ? 3200 : (arg < 64 ? 64 : arg); return 0;
+ 	case 0x19: CFG->overhead = arg; return 0;

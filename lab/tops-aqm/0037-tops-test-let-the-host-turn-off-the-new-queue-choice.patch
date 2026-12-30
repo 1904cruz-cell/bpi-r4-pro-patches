@@ -1,0 +1,129 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 20:24:33 +0000
+Subject: [PATCH 37/42] tops: test: let the host turn off the new queue choice
+ and the promise
+
+Two feature bits of command 0x16, off by default. With 128 a flow always
+has the queue at its hash, and with 256 no part of the cap is promised to
+a direction, both as before the changes "Give each flow a queue of its own
+while there is one" and "promise each direction a part of the buffer
+pool". So a fault on the router can be put down to one of them without
+another image.
+
+Neither costs anything per frame with its bit clear: the first is looked at
+where a flow is not found at its hash, the second when a scheduler writes
+its counters.
+
+Signed-off-by: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+---
+ README.md   |  2 +-
+ aqm.c       |  2 ++
+ aqm.h       |  2 ++
+ test/test.c | 22 ++++++++++++++++++++++
+ tops.c      |  4 +++-
+ 5 files changed, 30 insertions(+), 2 deletions(-)
+
+diff --git a/README.md b/README.md
+index fd927f1..79e889b 100644
+--- a/README.md
++++ b/README.md
+@@ -157,7 +157,7 @@ mtk-npu sends these to the management core. The reply is 0x300 + cmd.
+ | 0x11 / 0x12 | upload / download rate in kbps, at most 10000000 (0 = no pacing), also while running. The scheduler takes it over when it next writes its counters, word 15 of them is the rate in use |
+ | 0x13 / 0x14 | CoDel target / interval in us (default 5000 / 100000, the target is lowered as above) |
+ | 0x15 | L4S step in us (default 1000) |
+-| 0x16 | features: 1 ECN, 2 L4S, 4 ACK filter up, 8 ACK filter down, 16 per-host fairness, 32 drop instead of mark on upload (default 31) |
++| 0x16 | features: 1 ECN, 2 L4S, 4 ACK filter up, 8 ACK filter down, 16 per-host fairness, 32 drop instead of mark on upload (default 31), test: 128 a flow always takes the queue at its hash, 256 no part of the cap is promised to a direction |
+ | 0x17 | QID for a final port: port << 8 \| QID (0xff = the entry's own) |
+ | 0x18 | cap: frames both directions may queue |
+ | 0x1a / 0x1b | info ports (default 0x2302) / bits of RX word 4 handed back to them |
+diff --git a/aqm.c b/aqm.c
+index 1ac440d..27836d2 100644
+--- a/aqm.c
++++ b/aqm.c
+@@ -277,6 +277,8 @@ u32 aqm_place(struct aqm *q, u32 hash, u32 tag)
+ {
+ 	u32 w = hash / 32, b = hash % 32, k, idle;
+ 
++	if (q->cfg->feat & F_SHARE_QUEUE)	/* no tag is ever written then */
++		return hash;
+ 	for (k = hash + 1; k < hash + AQM_WAYS; k++)
+ 		if (q->tag[k] == tag)
+ 			return k % AQM_NFLOW;
+diff --git a/aqm.h b/aqm.h
+index 84e13c7..6be187c 100644
+--- a/aqm.h
++++ b/aqm.h
+@@ -34,6 +34,8 @@ typedef unsigned char u8;
+ #define F_HOSTS		16u	/* two-level DRR: hosts, then flows (else hosts are ignored) */
+ #define F_DROP_UP	32u	/* upload drops where it would mark (the ISP clears ECN); tops.c turns it into the bits below */
+ #define F_OVLD_DROP	64u	/* the overload signal drops the flow's head instead of marking it (with F_ECN off) */
++#define F_SHARE_QUEUE	128u	/* a flow stays in the queue at its hash, even if another one is there */
++#define F_SHARE_POOL	256u	/* no part of the pool is promised to a direction: tops.c */
+ 
+ /* drop reasons (aqm.drop callback) */
+ #define DR_CODEL	0
+diff --git a/test/test.c b/test/test.c
+index 8537ec2..808fced 100644
+--- a/test/test.c
++++ b/test/test.c
+@@ -1176,6 +1176,24 @@ static void t_flow_tags(void)
+ 	}
+ }
+ 
++/* F_SHARE_QUEUE: whatever waits, a flow has the queue at its hash, and none of its frames changes the CoDel state */
++static void t_share_queue(void)
++{
++	struct aqm_pkt p = { .len = 100 };
++	u32 h, i;
++
++	setup(F_HOSTS | F_SHARE_QUEUE, 300, 0);
++	Q.flow[7].count = 5;
++	for (i = 0; i < 2; i++)
++		for (h = 0; h < AQM_NFLOW; h++) {
++			p.sig = h * 77 + i;
++			CHECK_QUIET(flow_at(h, p.sig) == h, "hash %u: at %u", h, flow_at(h, p.sig));
++			aqm_enqueue(&Q, 2 * h + i, &p, h, 0, 0);
++		}
++	CHECK(Q.flow[7].count == 5 && !Q.st.moved && !Q.st.shared, "count %u, %u moved, %u shared", Q.flow[7].count,
++	      Q.st.moved, Q.st.shared);
++}
++
+ /* all places are in use, but no frame waits in any of them: shared, and not counted */
+ static void t_flow_idle(void)
+ {
+@@ -2194,6 +2212,9 @@ static void t_promise(void)
+ 			}
+ 	CHECK(!bad, "%u of the promises", bad);
+ 
++	CHECK(aqm_room(3072, 3000, 0) == 72 && aqm_room(3072, 3050, 0) == 64 && aqm_room(3072, 10, 0) == 3062,
++	      "nothing promised: what the other does not hold, at least 64");
++
+ 	/* two directions that take and give at random: together never above the pool, and the promise is always there */
+ 	for (n = 0; n < 200; n++) {
+ 		u32 ra = rnd() % 10000000, rb = rnd() % 10000000, q[2] = { 0, 0 }, pr[2];
+@@ -2354,6 +2375,7 @@ int main(void)
+ 		t_flow_guests();
+ 		t_flow_idle();
+ 		t_flow_tags();
++		t_share_queue();
+ 		for (i = 0; i < 20; i++) {
+ 			t_flow(i, 30, 1, 600);
+ 			t_flow(i, 100, 1, 600);
+diff --git a/tops.c b/tops.c
+index 3988690..27381d3 100644
+--- a/tops.c
++++ b/tops.c
+@@ -1038,9 +1038,11 @@ static void sched_target(struct aqm_cfg *ac, u32 rate)
+ 	ac->l4s_step = l4s * MHZ;
+ }
+ 
+-/* frames of the pool that direction d must leave to the other one */
++/* frames of the pool that direction d must leave to the other one; 0: only the 64 of aqm_room() */
+ static u32 sched_others(u32 d)
+ {
++	if (CFG->feat & F_SHARE_POOL)
++		return 0;
+ 	return aqm_promise(CFG->cap, d ? CFG->rate_up : CFG->rate_down, d ? CFG->rate_down : CFG->rate_up);
+ }
+ 

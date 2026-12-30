@@ -1,0 +1,705 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 19:41:00 +0000
+Subject: [PATCH 39/42] tops: test: read the head of a frame where it lies in
+ DRAM (command 0x1f)
+
+With the frames in DRAM an RX core has the HPDMA copy the first 96 bytes of
+every frame into the packet SRAM and reads them there: five register
+writes and six memw to start the copy, a poll and a memw to wait for it,
+and then a bus access for every word of the head. Measured on an R4 Pro
+(a test image, 29 December 2026): a word over the bus costs 27 cycles and a
+memw after a write 29, while the core's data cache, once the memory map
+is on, fetches a line of 128 bytes from DRAM in about 160 cycles and
+serves every further word of it at once. The cores can read DRAM at its
+own address and see the data the HPDMA sees.
+
+Command 0x1f (only while stopped, default 0) makes the RX cores do that:
+at the start they switch on the exception vectors, the memory map and the
+cache ways (map.S, the table and the sequence that ran in that image), and for
+each frame they drop what the cache holds of the buffer's first line, ask
+for that line and read the head from it. The check of the IP length stays;
+where it fails the line is dropped and read again. They take the map back
+when they stop.
+
+The head is only read that way. A frame to pad gets its copy as before,
+made when it is needed, and so does a frame the scheduler marks (the 64
+bytes that go back): both write into the copy and send it back over the
+frame, as they did. No core writes to DRAM through the cache. Such a copy
+is not started while a job that hp_wait() gave up on may still run on the
+channel (hp_fetch()), and the scheduler marks it only if it is the head
+the mark was decided for: EtherType, IP version and ECT where the RX core
+found them (ce_fits()). Otherwise the frame goes unmarked and is counted.
+
+A core reports that it runs only after pool_load(), which may turn the
+map on. An RX core with the map notes an exception in words 112 to 115 of
+its DTCM and parks: at the start the management core then never sees it
+running and the start fails with 0x200; later the host's watchdog reloads
+the program, and the command is off again. The words are cleared when a
+core turns the map on.
+
+0x1f 3 is a test of the path itself: each head that was read in place is
+compared with a copy the HPDMA makes right after, and the RX core counts
+in words 116 to 119 of its DTCM how many it compared and how many
+differed. Compared are the words the core kept and the line as its cache
+still holds it, since classify_v4() reads most words of a plain IPv4
+frame without keeping them. The copy goes to a place of the core's own.
+
+Without the command the data path is the one before. Counted per frame
+(DRAM, 1514 bytes to the WAN): 571 instead of 629 instructions, 4 instead
+of 13 memw, 5 instead of 13 loads over the bus and no register access to
+the HPDMA, for one line from DRAM.
+
+Signed-off-by: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+---
+ Makefile  |   9 +-
+ README.md |   1 +
+ link.ld   |   5 +-
+ map.S     | 139 +++++++++++++++++++++++++++++++
+ parse.h   |  10 +++
+ tops.c    | 239 ++++++++++++++++++++++++++++++++++++++++++++++++++----
+ 6 files changed, 383 insertions(+), 20 deletions(-)
+ create mode 100644 map.S
+
+diff --git a/Makefile b/Makefile
+index 44969c3..fa7d993 100644
+--- a/Makefile
++++ b/Makefile
+@@ -12,20 +12,23 @@ all: tops-aqm-offload.img tops-aqm-mgmt.img
+ start.o: start.S
+ 	$(CROSS)gcc $(CFLAGS) -c -o $@ $<
+ 
++map.o: map.S
++	$(CROSS)gcc $(CFLAGS) -c -o $@ $<
++
+ off-%.o: %.c aqm.h parse.h sta.h
+ 	$(CROSS)gcc $(CFLAGS) -c -o $@ $<
+ 
+ mgmt-%.o: %.c aqm.h parse.h sta.h
+ 	$(CROSS)gcc $(CFLAGS) -DMGMT -c -o $@ $<
+ 
+-offload.elf: start.o off-tops.o off-aqm.o off-sta.o link.ld
+-	$(CROSS)ld -nostdlib -T link.ld -o $@ start.o off-tops.o off-aqm.o off-sta.o
++offload.elf: start.o off-tops.o off-aqm.o off-sta.o map.o link.ld
++	$(CROSS)ld -nostdlib -T link.ld -o $@ start.o off-tops.o off-aqm.o off-sta.o map.o
+ 
+ mgmt.elf: start.o mgmt-tops.o link.ld
+ 	$(CROSS)ld -nostdlib -T link.ld -o $@ start.o mgmt-tops.o
+ 
+ %.bin: %.elf
+-	$(CROSS)objcopy -O binary -j .text $< $@
++	$(CROSS)objcopy -O binary -j .text -j .vec $< $@
+ 
+ dram0.bin:
+ 	head -c 64 /dev/zero > $@
+diff --git a/README.md b/README.md
+index 2ed2648..51d5df7 100644
+--- a/README.md
++++ b/README.md
+@@ -168,6 +168,7 @@ mtk-npu sends these to the management core. The reply is 0x300 + cmd.
+ | 0x27 | page aligned address below 4 GiB of the page with what the Wi-Fi chip is done with, 0 removes it (reply 0x10 while running, 0x11 for a bad address) |
+ | 0x28 | us that downloads to one Wi-Fi station may wait in the chip, also while running; 0 = only count (default). Bits 18:16: at least so many A-MPDUs, 0 = 3. Bit 19: the last of them by the station's share of the radio (reply 0x12 above 50000, 0x13 without the page) |
+ | 0x1e | test: bits 15:0: final ports whose frames go there without QDMA, also while running; 0 = none (default). For the Wi-Fi ports 8 and 9 with the page: when the WDMA ring of one is full, downloads to its stations wait, and frames from the LAN to them are dropped. Bit 17: only count that. Counters: S_SC_RING in tops.c |
++| 0x1f | test, with the frames in DRAM, only while stopped: 1 = the RX cores read the head of a frame where it lies, through the core's data cache, without the copy into the packet SRAM (map.S); 3 = the same, and each head is compared with a copy made right after: the words the core kept and the line as its cache still holds it (as slow as with the copy; words 116 to 119 in the DTCM of RX core 0 and 1: heads compared, heads that differed, id and word of the last one, the bits that differed; padded frames are not compared); 0 = with the copy (default). State at the last start: word 8 there (1 on, 2 not possible); an exception of such a core: words 112 to 115, cleared when a core turns the map on. A core that takes an exception while it turns the map on never reports running, and the start fails with 0x200 |
+ | 0x20 | start: TDMA set-up, a few frames of its own to find the ring that is next (reply 0x400 if one is lost), cores run, then TOPS LIVE to the host |
+ | 0x21 | stop: drain port 10, send what is queued, TDMA off (reply 0x4000: a core was not done in time, frames were dropped) |
+ | 0x22 | statistics into the management core's DTCM (words 0-127, listed in tops.c) |
+diff --git a/link.ld b/link.ld
+index 7062ed1..2724282 100644
+--- a/link.ld
++++ b/link.ld
+@@ -3,8 +3,11 @@ ENTRY(_start)
+ SECTIONS
+ {
+ 	.text 0x40020000 : { *(.text.start) start.o(.text) *(.literal .text .literal.* .text.*) }
++	/* the exception vectors of a core that runs with the memory map (map.S), VECBASE = 0x40027000 */
++	.vec 0x40027000 : { KEEP(*(.vec)) }
+ 	/DISCARD/ : { *(.comment) *(.xtensa.info) *(.xt.*) }
+ 	.check : { *(.rodata* .data* .bss* COMMON) }
+ 	ASSERT(SIZEOF(.check) == 0, "tops-aqm must not use data sections")
+-	ASSERT(SIZEOF(.text) <= 0x8000, "ITCM is 32 KiB")
++	ASSERT(SIZEOF(.text) <= 0x7000, "the code must end below the vectors")
++	ASSERT(SIZEOF(.vec) <= 0x1000, "ITCM is 32 KiB")
+ }
+diff --git a/map.S b/map.S
+new file mode 100644
+index 0000000..99a0643
+--- /dev/null
++++ b/map.S
+@@ -0,0 +1,139 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * The memory map (MPU), the cache ways and the exception vectors of a TOPS core, for an RX core that reads the
++ * heads of its frames where they lie in DRAM (tops.c, command 0x1f). The toolchain is built for another core
++ * (dc233c), which has no MPU: WPTLB has the encoding of WDTLB there, and the special registers it does not know are
++ * written as bytes. Special registers: 90 MPUENB, 97 MEMCTL, 98 CACHEADRDIS.
++ *
++ * Measured on an R4 Pro with the test image mp2 (29.12.2026): with this map a line of 128 bytes from DRAM takes
++ * about 160 cycles, every further word of it none, and the addresses the program uses today cost what they did.
++ */
++#define EXC		0x400001c0	/* OUTW[112]: cause, pc, address, count */
++#define E_CAUSE		0
++#define E_PC		4
++#define E_ADDR		8
++#define E_COUNT		12
++
++	.macro	wsr_n reg, sr
++	.byte	(\reg << 4), \sr, 0x13
++	.endm
++
++/*
++ * The vectors, relative to VECBASE: kernel 0x21c, user 0x23c, double exception 0x25c (as in the vendor's image).
++ * There is nothing to go back to: the core notes the exception and parks. It stops reloading its watchdog that way,
++ * and the host restarts the program.
++ */
++	.section .vec, "ax"
++	.literal_position
++	.literal .Lexc, EXC
++	.org	0x21c
++	j	exc
++	.org	0x23c
++	j	exc
++	.org	0x25c
++park:	j	park
++	.org	0x280
++exc:	l32r	a0, .Lexc
++	rsr.exccause a2
++	s32i	a2, a0, E_CAUSE
++	rsr.epc1 a2
++	s32i	a2, a0, E_PC
++	rsr.excvaddr a2
++	s32i	a2, a0, E_ADDR
++	l32i	a2, a0, E_COUNT
++	addi	a2, a2, 1
++	s32i	a2, a0, E_COUNT
++	j	park
++
++	.text
++	.literal_position
++	.literal .Ltab, mpu_tab
++	.literal .Ltab_end, mpu_tab_end
++	.literal .Lmemctl, 0xffffff08	/* all cache ways, as the vendor's start code sets it */
++
++/*
++ * void map_on(void): the cache ways on, all 16 entries of the map off, then the table from its last entry down into
++ * entries 15, 14, ... (the start addresses must rise with the entry number at any time).
++ */
++	.align	4
++	.global	map_on
++map_on:
++	l32r	a2, .Lmemctl
++	wsr_n	2, 97
++	isync
++	movi	a2, 0
++	wsr_n	2, 98
++	movi	a3, 0
++1:	memw
++	wdtlb	a3, a2		/* WPTLB at = entry number, as = 0: off */
++	addi	a3, a3, 1
++	bltui	a3, 16, 1b
++	l32r	a4, .Ltab_end
++	l32r	a5, .Ltab
++	movi	a6, 15
++2:	addi	a4, a4, -8
++	l32i	a7, a4, 4
++	l32i	a8, a4, 0
++	or	a7, a7, a6
++	memw
++	wdtlb	a7, a8		/* WPTLB at = type | access | entry number, as = start address | 1 */
++	addi	a6, a6, -1
++	bne	a4, a5, 2b
++	isync
++	ret
++
++/* u32 map_rsr(u32 which): 0 MEMCTL, 1 CACHEADRDIS, 2 MPUENB */
++	.macro	rsr_n reg, sr
++	.byte	(\reg << 4), \sr, 0x03
++	.endm
++	.align	4
++	.global	map_rsr
++map_rsr:
++	beqz	a2, 1f
++	addi	a2, a2, -1
++	beqz	a2, 2f
++	rsr_n	2, 90
++	ret
++1:	rsr_n	2, 97
++	ret
++2:	rsr_n	2, 98
++	ret
++
++/* void map_off(u32 memctl, u32 cacheadrdis): the map off, both registers as they were */
++	.align	4
++	.global	map_off
++map_off:
++	movi	a4, 0
++	movi	a5, 0
++1:	memw
++	wdtlb	a5, a4
++	addi	a5, a5, 1
++	bltui	a5, 16, 1b
++	isync
++	wsr_n	2, 97
++	wsr_n	3, 98
++	isync
++	ret
++
++/*
++ * The map: start address | 1, type (20:12) | access (11:8). Types and access as in the vendor's table: 0x007 device
++ * with buffered writes, 0x018 not cached, 0x0f7 cached with write back, 0x0c4 cached with write through; access 0
++ * none, 0xe read and write, 0xf also execute. The addresses the program uses today (0x09..., 0x15...) stay
++ * uncached. DRAM is cached at its own address from 0x40050000, except where the core sees the packet SRAM
++ * (0x4e000000) and the cluster L2 (0x4e100000) instead: chunks there are not read in place (map_ok() in tops.c).
++ */
++	.align	4
++mpu_tab:
++	.word	0x00000001, 0x00006000
++	.word	0x09100001, 0x00007e00
++	.word	0x20000001, 0x00006000
++	.word	0x40000001, 0x00018e00
++	.word	0x40008001, 0x00006000
++	.word	0x40020001, 0x00018f00
++	.word	0x40028001, 0x00006000
++	.word	0x40050001, 0x000f7e00
++	.word	0x4e000001, 0x000f7e00
++	.word	0x4e100001, 0x000f7e00
++	.word	0x4e128001, 0x000c4e00
++	.word	0x4e140001, 0x000f7e00
++mpu_tab_end:
+diff --git a/parse.h b/parse.h
+index b4b3a96..cf7be72 100644
+--- a/parse.h
++++ b/parse.h
+@@ -262,6 +262,16 @@ static inline void pad_head(struct frame *f, u32 to)
+ }
+ 
+ /* set the ECN field of the frame at base (IP header at l3) to CE; IPv4 header checksum by RFC 1624 */
++/* is the head at base one that set_ce() may mark: IPv4 or IPv6 at l3 as @v6 says, and ECT or CE already */
++static inline u32 ce_fits(u32 base, u32 l3, u32 v6)
++{
++	u32 et = (rb(base, l3 - 2) << 8) | rb(base, l3 - 1);
++
++	if (v6)
++		return et == 0x86dd && (rb(base, l3) >> 4) == 6 && (rb(base, l3 + 1) & 0x30);
++	return et == 0x0800 && (rb(base, l3) >> 4) == 4 && (rb(base, l3 + 1) & 3);
++}
++
+ static inline void set_ce(u32 base, u32 l3, u32 v6)
+ {
+ 	if (v6) {
+diff --git a/tops.c b/tops.c
+index 81b3146..9513abb 100644
+--- a/tops.c
++++ b/tops.c
+@@ -82,7 +82,8 @@ typedef char pkt_pool_in_sram[(PKTBASE + NPKTBUF * BUFSZ <= 0x09800000u) ? 1 : -
+  * in DRAM, 4064 buffers of 2 KiB (ids 0-2047 in chunk 0, 2048-4063 in chunk 1), and the packet SRAM holds per id a
+  * 96-byte copy of the frame's head (HDR, made by HPDMA when the frame arrives; the parser reads 96 bytes at most), the
+  * scheduler's 16-byte record (REC) and the 20 RX info words (INFO); the 32 test frames (ids 4064-4095) stay in SRAM.
+- * The cores never load from DRAM; only the TDMA and HPDMA touch it, and every address they get comes from PKT(), which
++ * The cores never write to DRAM, and load from it only with heads read in place (command 0x1f); otherwise only the
++ * TDMA and HPDMA touch it, and every address they get comes from PKT(), which
+  * cannot leave the two chunks (or the SRAM test frames): ids are bounded, and a chunk address is taken only if it is
+  * page aligned and the chunk lies in DRAM below 4 GiB, [0x40000000, 0xffc00000] (chunk_ok(), checked by the
+  * management core when it gets it and by every core again at start). Page alignment is enough (a chunk is only ever
+@@ -109,6 +110,9 @@ struct pool {
+ 	u32 own0;	/* RX core 1 owns ids own0..nbuf-1 at start, core 0 the ids below own0 */
+ 	u32 hp;		/* this core's HPDMA channel (cluster instance, channel = core) */
+ 	u32 hp_err;	/* HPDMA jobs that did not finish in time */
++	u32 inplace;	/* command 0x1f and chunks that allow it: the RX cores are to read the heads in place, without a copy */
++	u32 map;	/* RX cores: 1: the memory map is on and they do; 2: it could not be turned on, heads are copied */
++	u32 memctl, cadis, vec;		/* MEMCTL, CACHEADRDIS and VECBASE as they were before */
+ };
+ #ifdef MGMT
+ #define POOL		((struct pool *)(DTCM + 0x6800))
+@@ -160,6 +164,13 @@ typedef char dretq_fits[(DRETQ >= DINJ + NINJ * BUFSZ && DRETQ + 8u * DRQN * 4u
+ typedef char ddone_fits[(DDONE >= DRETQ + 8u * DRQN * 4u && DDONE + DONE_LEN <= 0x09800000u &&
+ 			 DONE_LEN == (STA_PAGE_CNT + STA_WCIDS) * 4u) ? 1 : -1];
+ 
++/*
++ * Command 0x1f 3: where an RX core has the head copied that it compares with what it read in place, 128 bytes each.
++ * Free only with the frames in DRAM, as DDONE is, and heads are read in place only then.
++ */
++#define DCHK		0x097d1000u
++typedef char dchk_fits[(DCHK >= DDONE + DONE_LEN && DCHK + 2u * 128u <= 0x09800000u && HDRLEN <= 128u) ? 1 : -1];
++
+ /* where the cores read the frame's head: the frame itself in SRAM, else its copy */
+ static inline u32 HDR(u32 id)
+ {
+@@ -235,6 +246,15 @@ static inline u32 ret_to(void)
+ #define S_RX_W2UP	21	/* RX words 2 and 3 of the same upload frame (where tops_entry shows) */
+ #define S_RX_W3UP	22
+ #define S_RX_HPERR	23	/* DRAM mode: head copies (HPDMA) not done in time: frame dropped */
++/*
++ * Heads read in place (command 0x1f), in the RX core's own DTCM (debugfs mem, core 0 and 1): the state at the last
++ * start (pool.map: 0 not asked for, 1 on, 2 asked for but not possible). Frames that are padded (S_RX_SHORT) get a
++ * copy all the same. Words 112 to 115 hold an exception of a core that runs with the map: cause, pc, address, count
++ * (map.S); they are cleared when a core turns the map on, so that they outlive a reload by the host's watchdog.
++ */
++#define O_RX_MAP	8
++#define O_RX_EXC	112	/* EXC in map.S */
++#define O_RX_CHK	116	/* command 0x1f 3: heads compared, heads that differed, place and difference of the last */
+ #define S_RX_LATE	24	/* frames that arrived after the stop: dropped, buffer posted again */
+ #define S_RX_STALE	25	/* DRAM mode, IPv4: head copy whose IP length does not fit the frame length */
+ #define S_RX_STALEFIX	26	/* ... and a second copy that does: the first one ran ahead of the frame's data */
+@@ -283,6 +303,7 @@ struct shcfg {
+ 	u32 sta_us;		/* command 0x28: so much may wait in the Wi-Fi chip for a station, in us (sta_target()), 0: only count */
+ 	/* test, command 0x1e: 15:0: final ports whose frames do not go through QDMA; 16: DIR_BARE, 17: DIR_COUNT */
+ 	u32 direct;
++	u32 inplace;		/* command 0x1f, with DRAM chunks: the RX cores read a frame's head where it lies */
+ };
+ #define CFG		((volatile struct shcfg *)C_CFG)
+ #define DIR_BARE	(1u << 16)	/* test: words 5-7 of a frame without its own are 0, no tx_shield() */
+@@ -354,6 +375,43 @@ static inline void wrp(u32 a, u32 v)
+ 	__asm__ volatile("s32i %0, %1, 0" : : "a"(v), "a"(a));
+ }
+ 
++#ifndef MGMT
++/*
++ * The memory map and the data cache (map.S). An RX core switches them on when the host asked for heads read in
++ * place (command 0x1f) and takes them back when it stops. The cache keeps lines of 128 bytes, 32 KiB of them.
++ */
++#define MAP_VEC		0x40027000u	/* link.ld */
++#define MAP_MPUENB	0xfff0u		/* the 12 entries of the map, in entries 4 to 15 */
++void map_on(void);
++void map_off(u32 memctl, u32 cacheadrdis);
++u32 map_rsr(u32 which);			/* 0 MEMCTL, 1 CACHEADRDIS, 2 MPUENB */
++
++/* the line that holds a is not in the cache any more */
++static inline void dhi(u32 a)
++{
++	__asm__ volatile("dhi %0, 0" : : "a"(a) : "memory");
++}
++
++/* ask for the line that holds a; the core goes on meanwhile */
++static inline void dpfr(u32 a)
++{
++	__asm__ volatile("dpfr %0, 0" : : "a"(a));
++}
++
++static inline u32 vecbase(void)
++{
++	u32 v;
++
++	__asm__ volatile("rsr.vecbase %0" : "=a"(v));
++	return v;
++}
++
++static inline void set_vecbase(u32 v)
++{
++	__asm__ volatile("wsr.vecbase %0\n\trsync" : : "a"(v));
++}
++#endif
++
+ /*
+  * NPU watchdog of each core (mtk-npu TOP_WDT_MODE 0x09112000, CLUST_WDT_MODE(x) 0x09612000 + 0x100 * x, mode 0x2d):
+  * +0x18 counts down at 26 MHz, from 0xffffffff after a core reset (165 s). Writing 0x1971 to +0x08 reloads it to
+@@ -452,6 +510,63 @@ static u32 hp_copy(u32 src, u32 dst, u32 len)
+ 	hp_start(src, dst, len);
+ 	return hp_wait();
+ }
++
++/*
++ * A copy of a head that is then changed and written back over the frame (heads read in place). Not while a job that
++ * hp_wait() gave up on may still run: if the channel does not take a start then, the end of the old job passes for
++ * the end of this one, and the head that the core works with is a wrong one. 1: not copied. The
++ * channel is asked each time: pool.hp_err starts at 0 again with every start, a job may be older than that.
++ */
++static u32 hp_fetch(u32 src, u32 dst, u32 len)
++{
++	if (rd(POOL->hp + HP_START) & (HP_GO | HP_BUSY))
++		return 1;
++	return hp_copy(src, dst, len);
++}
++#endif
++
++#ifndef MGMT
++/*
++ * A chunk the core can read in place: DRAM at its own address, where the map (map.S) has it cached. Not where the
++ * core sees the packet SRAM and the cluster L2 instead (0x4e000000 to 0x4e13ffff), and not below 0x40050000.
++ */
++static inline u32 map_ok(u32 a)
++{
++	return a >= 0x4e140000u || (a >= 0x40050000u && a <= 0x4e000000u - DCHUNK);
++}
++
++/* the vectors, the map and the cache ways on; 0: the core did not take them, and everything is as it was */
++static u32 map_start(struct pool *p)
++{
++	u32 k;
++
++	for (k = 0; k < 4; k++)		/* what an exception of an earlier start or another image left there */
++		OUTW[O_RX_EXC + k] = 0;
++	p->vec = vecbase();
++	p->memctl = map_rsr(0);
++	p->cadis = map_rsr(1);
++	set_vecbase(MAP_VEC);
++	if (vecbase() != MAP_VEC) {
++		set_vecbase(p->vec);
++		return 0;
++	}
++	map_on();
++	if (map_rsr(2) != MAP_MPUENB) {
++		map_off(p->memctl, p->cadis);
++		set_vecbase(p->vec);
++		return 0;
++	}
++	return 1;
++}
++
++static void map_stop(struct pool *p)
++{
++	if (p->map != 1)
++		return;
++	map_off(p->memctl, p->cadis);
++	set_vecbase(p->vec);
++	p->map = 0;
++}
+ #endif
+ 
+ /* each core at start: the pool as configured, the chunks checked again; HPDMA set up in DRAM mode */
+@@ -468,10 +583,20 @@ static void pool_load(u32 core)
+ 	p->own0 = p->nbuf / 2;
+ 	p->hp = HP_CLUST + 0x100u * (core & 3);
+ 	p->hp_err = 0;
++	p->map = 0;
++	p->inplace = 0;
+ 	if (p->dram && core < 4) {
+ 		wr(p->hp + HP_CTRL, HP_CTRL_VAL);
+ 		memw();
+ 	}
++#ifndef MGMT
++	if (p->dram && CFG->inplace) {
++		/* the same answer in all four cores; an RX core that then fails to take the map copies as before */
++		p->inplace = map_ok(a) && map_ok(b) ? CFG->inplace : 0;
++		if (core < 2)
++			p->map = p->inplace && map_start(p) ? 1 : 2;
++	}
++#endif
+ }
+ 
+ static inline void setb(u32 reg, u32 m) { wr(reg, rd(reg) | m); }
+@@ -534,7 +659,8 @@ static u32 rx_words_late(u32 d)
+ #define S_SC_BYPASS	14	/* LAN-to-LAN frames sent on without AQM */
+ #define S_SC_RATE	15	/* the rate in use, kbit/s */
+ #define S_SC_MARKOVER	16	/* CE marks above three quarters of the cap (aqm_stats.mark_over) */
+-#define S_SC_HPERR	17	/* DRAM mode: write-backs of a marked head not done in time (frame sent unmarked) */
++#define S_SC_HPERR	17	/* DRAM mode: marks not made, the frame went unmarked: the write-back of the head was not done
++				 * in time, or with heads read in place its copy was not, or was not the head expected */
+ #define S_SC_LOOPS	18
+ #define S_SC_MOVED	19	/* aqm_stats.moved and .shared: only where frames waited */
+ #define S_SC_SHARED	20
+@@ -566,15 +692,16 @@ static void wait_go(u32 core, u32 *wl)
+ {
+ 	while (!rd(C_GO))
+ 		wdt_kick(core, wl);
+-	wr(C_READY(core), 1);
+-	memw();
+ }
+ 
+ /* RX core c: rings 2c and 2c+1. Its free list (u16, up to 4096 ids) sits in its DTCM where a scheduler keeps its
+  * queue state */
+ /*
+  * DRAM mode: the frame's head into HDR(id). rx_core() starts the copy, gives the ring a new buffer meanwhile, and
+- * only then waits for it here. Check (IPv4 without VLAN tag): the IP total length must fit the frame length from the
++ * only then waits for it here. With heads read in place (command 0x1f, pool.map) there is no copy: f->base is the
++ * frame in DRAM, rx_core() asked for its first line, and the first word read here waits for what is left of that.
++ *
++ * Check (IPv4 without VLAN tag): the IP total length must fit the frame length from the
+  * descriptor; a copy that does not fit is made once more. Counted, never dropped for it. It guards against a copy
+  * that runs ahead of the frame's data in DRAM (the TDMA's DDONE in L2 before its data in DRAM), which the write-back
+  * of a mark would turn into a broken frame; it has not found one in about 10 M frames. 0: copied.
+@@ -589,21 +716,54 @@ static inline u32 head_fits(struct frame *f)
+ 	return tot + 14 == f->len || (f->len <= 60 && tot + 14 < f->len);	/* or padded */
+ }
+ 
+-static inline u32 head_get(u32 id, struct frame *f, u32 *stale, u32 *fixed)
++static inline u32 head_get(u32 id, struct frame *f, u32 inplace, u32 *stale, u32 *fixed)
+ {
+-	if (hp_wait())		/* the copy that rx_core() started */
++	if (!inplace && hp_wait())	/* the copy that rx_core() started */
+ 		return 1;
+ 	if (head_fits(f))
+ 		return 0;
+ 	(*stale)++;
+ 	f->have = 0;
+-	if (hp_copy(PKT(id), f->base, HDRLEN))
++	if (inplace)
++		dhi(f->base);		/* the line again, as the copy would be made again */
++	else if (hp_copy(PKT(id), f->base, HDRLEN))
+ 		return 1;
+ 	if (head_fits(f))
+ 		(*fixed)++;
+ 	return 0;
+ }
+ 
++/*
++ * Test (command 0x1f 3): what classify() read of a head in place against a copy that the HPDMA makes now, as it
++ * made it for every frame before. Compared are the words that classify() kept (f->w) and the line as the cache still
++ * holds it: the core has loaded nothing else from DRAM since, so that is what the reads past fw() (classify_v4())
++ * saw. Bytes behind the end of the frame are left out. The copy goes to a place of the core's own (DCHK), not to
++ * HDR(id), where one that ends late could meet the scheduler's mark. Counted in the core's DTCM (O_RX_CHK); the
++ * frame goes on either way.
++ */
++static __attribute__((noinline)) void head_check(u32 core, u32 id, struct frame *f)
++{
++	u32 k, bad = 0, c = DCHK + core * 128u;
++
++	if (f->base != PKT(id) || hp_fetch(PKT(id), c, HDRLEN))
++		return;		/* padded: classified from a copy already */
++	for (k = 0; k < PW && 4 * k < f->len; k++) {
++		u32 w = rd(c + 4 * k), diff = rdw(f->base + 4 * k) ^ w;
++
++		if (f->have >> k & 1)
++			diff |= f->w[k] ^ w;
++		if (4 * k + 4 > f->len)		/* what lies behind the frame is not the frame's */
++			diff &= (1u << (f->len - 4 * k) * 8) - 1;
++		if (diff) {
++			OUTW[O_RX_CHK + 2] = id | k << 16;
++			OUTW[O_RX_CHK + 3] = diff;
++			bad = 1;
++		}
++	}
++	OUTW[O_RX_CHK]++;
++	OUTW[O_RX_CHK + 1] += bad;
++}
++
+ /*
+  * Pad a frame that is shorter than its MAC would send, from Wi-Fi or because the PPE took a header off it. The MAC is
+  * not trusted to do it: frames of up to 40 bytes got a wrong CRC on the way to the switch and stopped its queue
+@@ -611,6 +771,13 @@ static inline u32 head_get(u32 id, struct frame *f, u32 *stale, u32 *fixed)
+  */
+ static u32 frame_pad(u32 id, struct frame *f, u32 to)
+ {
++	if (POOL->map == 1) {
++		/* read in place: the padding is written into a copy, as without the map, and the copy goes back */
++		if (hp_fetch(PKT(id), HDR(id), HDRLEN))
++			return 1;
++		f->base = HDR(id);
++		f->have = 0;
++	}
+ 	pad_head(f, to);
+ 	return POOL->dram ? hp_copy(HDR(id), PKT(id), WBLEN) : 0;
+ }
+@@ -642,7 +809,7 @@ static __attribute__((noinline)) void rx_core(u32 c, u32 *wl)
+ 	u32 w4s[2] = { 0, 0 }, w7s[2] = { 0, 0 }, w5u = 0, w6u = 0, w2u = 0, w3u = 0, hperr = 0, stale = 0, stalefix = 0;
+ 	u32 seq[2], turn, late = 0, t_late = 0;		/* number of the next frame in each ring, and whose turn it is */
+ 	u32 shrt = 0, ordered = 1;	/* what C_ORDER was in the round before */
+-	u32 rxn = pl->rxn;
++	u32 rxn = pl->rxn, map = pl->map == 1 ? pl->inplace : 0;
+ 
+ 	/* the management core posted ids base + k * rxn + i in ring 2c + k (start()) */
+ 	for (k = 0; k < 2; k++)
+@@ -659,6 +826,9 @@ static __attribute__((noinline)) void rx_core(u32 c, u32 *wl)
+ 	for (k = 0; k <= S_RX_TORN + 1; k++)
+ 		wr(st + 4 * k, 0);
+ 	wr(st + 4 * S_RX_TAG, 0x4e524f54);
++	OUTW[O_RX_MAP] = pl->map;
++	for (k = 0; k < 4; k++)
++		OUTW[O_RX_CHK + k] = 0;
+ 	wr(st + 4 * S_RX_SHORT, 0);
+ 	while (rd(C_STOP) < 1) {
+ 		loops++;
+@@ -774,8 +944,18 @@ static __attribute__((noinline)) void rx_core(u32 c, u32 *wl)
+ 					 * head_get() waits for what is left of it. SRAM mode: no copy to wait for,
+ 					 * and the slot gets its buffer behind classify(), see there
+ 					 */
+-					if (pl->dram)
++					if (map) {
++						/*
++						 * No copy: the head (HDRLEN) lies in the first line of the buffer, and
++						 * the cache fetches it while the slot gets its next buffer. What the
++						 * cache still holds of that line is the frame that was there before
++						 */
++						f.base = PKT(id);
++						dhi(f.base);
++						dpfr(f.base);
++					} else if (pl->dram) {
+ 						hp_start(PKT(id), f.base, HDRLEN);
++					}
+ 					/*
+ 					 * no done flag (rx_words_late() gave up, or nobody waits any more): words 4
+ 					 * to 7 may still be on their way. The slot keeps them about as long as it did
+@@ -814,7 +994,7 @@ static __attribute__((noinline)) void rx_core(u32 c, u32 *wl)
+ 					rxid[k][next[k]] = nid;
+ 					if (pl->dram)
+ 						post_rx(d, PKT(nid));
+-					if (pl->dram && head_get(id, &f, &stale, &stalefix)) {
++					if (pl->dram && head_get(id, &f, map, &stale, &stalefix)) {
+ 						hperr++;		/* the head did not arrive: frame dropped */
+ 						freel[nf++] = id;
+ 					} else if (len < least && frame_pad(id, &f, least)) {
+@@ -829,6 +1009,8 @@ static __attribute__((noinline)) void rx_core(u32 c, u32 *wl)
+ 						u32 te = w2 & 0x3f;
+ 
+ 						classify(&f, dir == 0, te >= 2 ? te : 0, w3 >> 16, &m);
++						if (map & 2)
++							head_check(c, id, &f);
+ 						if (len < least) {
+ 							shrt++;
+ 							len = least;
+@@ -1341,10 +1523,21 @@ static void sched_core(u32 core, u32 d, u32 *wl)
+ 			if (id == AQM_NONE)
+ 				break;
+ 			if (q->cur.flags & PF_MARK) {
+-				/* on the head copy in DRAM mode, which then goes back over the frame's head */
+-				set_ce(HDR(id), 14 + 4 * (q->cur.flags >> 6), q->cur.flags & PF_V6);
+-				if (POOL->dram && hp_copy(HDR(id), PKT(id), WBLEN))
++				/*
++				 * on the head copy in DRAM mode, which then goes back over the frame's head. With
++				 * heads read in place the copy is made here first, of what goes back. Without it,
++				 * or if it is not the head the mark was decided for (EtherType, IP version and
++				 * ECT at the place the RX core found them), the frame goes unmarked and is counted
++				 */
++				u32 l3 = 14 + 4 * (q->cur.flags >> 6), v6 = q->cur.flags & PF_V6;
++
++				if (POOL->inplace && (hp_fetch(PKT(id), HDR(id), WBLEN) || !ce_fits(HDR(id), l3, v6))) {
+ 					hperr++;
++				} else {
++					set_ce(HDR(id), l3, v6);
++					if (POOL->dram && hp_copy(HDR(id), PKT(id), WBLEN))
++						hperr++;
++				}
+ 			}
+ 			e = TXQ(d) + (th % QN) * 8;
+ 			wrp(e, id | ((u32)q->cur.len << 16));
+@@ -1470,10 +1663,18 @@ void tops_main(void)
+ 	for (;;) {
+ 		wait_go(core, &wl);
+ 		pool_load(core);
+-		if (core < 2)
++		/*
++		 * Running only now: pool_load() may turn the memory map on. A core that takes an exception there
++		 * never reports, the start fails with 0x200, and the host is not told that the program is live.
++		 */
++		wr(C_READY(core), 1);
++		memw();
++		if (core < 2) {
+ 			rx_core(core, &wl);
+-		else
++			map_stop(POOL);
++		} else {
+ 			sched_core(core, core - 2, &wl);
++		}
+ 		wr(C_READY(core), 2);
+ 		memw();
+ 		while (rd(C_GO))
+@@ -1600,6 +1801,7 @@ static void defaults(void)
+ 	CFG->done = 0;
+ 	CFG->sta_us = 0;
+ 	CFG->direct = 0;
++	CFG->inplace = 0;
+ 	CFG->chunk[0] = CFG->chunk[1] = 0;
+ 	CFG->overhead = 24;
+ 	for (k = 0; k < 16; k++)
+@@ -2475,6 +2677,11 @@ static u32 command(u32 cmd, u32 arg)
+ 		CFG->chunk[arg & 1] = arg & ~1u;
+ 		return 0;
+ 	case 0x1d: CFG->shield = arg; return 0;
++	case 0x1f:		/* with DRAM chunks: the RX cores read the heads in place, see map.S */
++		if (MS->running)
++			return 0x10;
++		CFG->inplace = arg & 1 ? arg & 3 : 0;	/* 3: and each head compared with a copy, see head_check() */
++		return 0;
+ 	case 0x27:
+ 		if (MS->running)
+ 			return 0x10;

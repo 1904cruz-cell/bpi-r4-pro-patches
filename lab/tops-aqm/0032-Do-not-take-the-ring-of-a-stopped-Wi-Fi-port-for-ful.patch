@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 11:55:19 +0000
+Subject: [PATCH 32/42] Do not take the ring of a stopped Wi-Fi port for full
+
+When the Wi-Fi card is reset, the driver sets the DMA index of the ring
+back to 0 first and then the CPU index. They stay equal until the ring
+gets buffers again. sta_ring() takes that for a full ring if the look
+before found 512 frames or more. That is the case if so many were in the
+ring, and also if the look came between the two writes, where even an
+empty ring can give any number. Then all stations at the port are held
+although nothing is in the ring, until the indices move.
+
+The page from the driver says whether WED runs. While it does not, take
+equal indices for an empty ring. A look at a stopped port leaves 0
+behind, so this also holds from the start of the port until it gets its
+buffers.
+
+Found in review.
+
+Signed-off-by: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+---
+ sta.c       |  6 +++---
+ test/test.c | 16 +++++++++++++++-
+ 2 files changed, 18 insertions(+), 4 deletions(-)
+
+diff --git a/sta.c b/sta.c
+index 240116e..e34059f 100644
+--- a/sta.c
++++ b/sta.c
+@@ -434,15 +434,15 @@ void sta_rings(struct stas *l, u32 on, u32 count)
+ /*
+  * The frames for a port wait in the ring of its WDMA until WED has a token for them and the chip takes them. When it is
+  * full, the PSE stops who sends to the port. An empty ring has its DMA index one ahead of the CPU index (measured), and
+- * a full one has both the same. Should an empty one have that, too, in some state, e.g. after a reset of the chip, all
+- * that goes there would wait for good. So it only counts as full when it was filling up before.
++ * a full one has both the same. An empty one has that, too, after a reset, until the driver gives it buffers, and all
++ * that goes there would wait for good. So it only counts as full when it was filling up before and the port is up.
+  */
+ void sta_ring(struct stas *l, u32 port, u32 crx, u32 drx, u32 now)
+ {
+ 	struct ring *r = &l->ring[port];
+ 	u32 used = (drx - crx - 1) & (RING_N - 1);
+ 
+-	if (used == RING_N - 1 && r->used < RING_N / 2)
++	if (used == RING_N - 1 && (r->used < RING_N / 2 || !l->port[port].up))
+ 		used = 0;
+ 	r->used = used;
+ 	if (used > r->max)
+diff --git a/test/test.c b/test/test.c
+index 7951da8..bca1c69 100644
+--- a/test/test.c
++++ b/test/test.c
+@@ -1903,7 +1903,7 @@ static u32 ring_at(u32 p, u32 crx, u32 used)
+ /* sta_ring(): a full ring holds the stations at its port, and only these */
+ static void t_ring(void)
+ {
+-	u32 a, b, c, i, bad = 0, full = 0, used = 0;
++	u32 a, b, c, i, bad = 0, full = 0, used = 0, tokens;
+ 
+ 	sim_init(0, 0);
+ 	sta_look(&SL, page, sim_now += SIM_LOOK * MHZ);
+@@ -1935,6 +1935,20 @@ static void t_ring(void)
+ 	CHECK(ring_at(0, 4, RING_N - 2) && SL.ring[0].max == RING_N - 1, "a nearly full ring lets go");
+ 	ring_at(0, 900, 300);
+ 	CHECK(!ring_at(0, 0, RING_N - 1), "indices set back: held for good");
++	/* a reset sets the DMA index back first: a look in between finds any number, and then they are equal */
++	ring_at(0, 0, 900);
++	CHECK(ring_at(0, 0, RING_N - 1), "a full ring lets go while the port is up");
++	tokens = page[STA_TOKENS];
++	page[STA_TOKENS] = 0;
++	sta_look(&SL, page, sim_now += SIM_LOOK * MHZ);
++	CHECK(!ring_at(0, 0, RING_N - 1), "reset while the ring was full: held for good");
++	ring_at(0, 0, 900);
++	CHECK(!ring_at(0, 0, RING_N - 1), "a look between the two indices: held for good");
++	page[STA_TOKENS] = tokens;
++	page[STA_STARTS]++;
++	sta_look(&SL, page, sim_now += SIM_LOOK * MHZ);
++	CHECK(!ring_at(0, 0, RING_N - 1), "started again, no buffers yet: held");
++	CHECK(!ring_at(0, RING_N - 1, 0), "empty after the reset: held");
+ 
+ 	/* the time that it was full, with the look that finds it free */
+ 	sta_rings(&SL, 1, 0);

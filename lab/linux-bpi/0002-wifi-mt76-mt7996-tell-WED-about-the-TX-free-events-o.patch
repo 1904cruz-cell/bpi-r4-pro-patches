@@ -1,0 +1,148 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 17:54:26 +0000
+Subject: [PATCH 2/3] wifi: mt76: mt7996: tell WED about the TX free events of
+ its frames
+
+The TX free events also have the tokens that WED took for frames from
+the PPE. mt76 does not own them and skips them. Count them for each
+station of an event, and report them to the WED that the station's
+frames go through, which can tell a program on the TOPS cores.
+
+Move the choice of the WED for a band into a helper for that, as
+mt7996_net_fill_forward_path() has it, too.
+
+Only built on this tree. An earlier version, on a tree based on Linux
+7.3.10, runs on my router.
+
+Signed-off-by: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+---
+ .../net/wireless/mediatek/mt76/mt7996/mac.c   | 22 +++++++++++++++++++
+ .../net/wireless/mediatek/mt76/mt7996/main.c  | 15 ++-----------
+ .../wireless/mediatek/mt76/mt7996/mt7996.h    | 12 ++++++++++
+ 3 files changed, 36 insertions(+), 13 deletions(-)
+
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7996/mac.c b/drivers/net/wireless/mediatek/mt76/mt7996/mac.c
+index 418b9d368..026cb7d08 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt7996/mac.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7996/mac.c
+@@ -1575,6 +1575,21 @@ out:
+ 	mt76_put_txwi(mdev, t);
+ }
+ 
++/* frames that WED got from the PPE: it has taken their tokens back itself */
++static void
++mt7996_mac_wed_tx_done(struct mt7996_dev *dev, struct mt76_wcid *wcid,
++		       u32 count)
++{
++	struct mtk_wed_device *wed;
++
++	if (!count || !wcid)
++		return;
++
++	wed = mt7996_band_wed(dev, wcid->phy_idx);
++	if (mtk_wed_device_active(wed))
++		mtk_wed_device_tx_done(wed, wcid->idx, count);
++}
++
+ static void
+ mt7996_mac_tx_free(struct mt7996_dev *dev, void *data, int len)
+ {
+@@ -1589,6 +1604,7 @@ mt7996_mac_tx_free(struct mt7996_dev *dev, void *data, int len)
+ 	LIST_HEAD(free_list);
+ 	struct sk_buff *skb, *tmp;
+ 	void *end = data + len;
++	u32 wed_done = 0;
+ 	bool wake = false;
+ 	u16 total, count = 0;
+ 	u8 ver;
+@@ -1626,6 +1642,9 @@ mt7996_mac_tx_free(struct mt7996_dev *dev, void *data, int len)
+ 			unsigned int id;
+ 			u16 idx;
+ 
++			mt7996_mac_wed_tx_done(dev, wcid, wed_done);
++			wed_done = 0;
++
+ 			idx = FIELD_GET(MT_TXFREE_INFO_WLAN_ID, info);
+ 			wcid = mt76_wcid_ptr(dev, idx);
+ 			sta = wcid_to_sta(wcid);
+@@ -1695,6 +1714,8 @@ next:
+ 					trace_mt7996_mac_tx_free(dev,
+ 						MT7996_TXFREE_INVALID_MSDU_ID, data, len,
+ 						wcid ? wcid->idx : 0, msdu);
++				else
++					wed_done++;
+ 				continue;
+ 			}
+ 
+@@ -1702,6 +1723,7 @@ next:
+ 					 &free_list);
+ 		}
+ 	}
++	mt7996_mac_wed_tx_done(dev, wcid, wed_done);
+ 
+ 	if (wake)
+ 		mt76_set_tx_blocked(&dev->mt76, false);
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7996/main.c b/drivers/net/wireless/mediatek/mt76/mt7996/main.c
+index 719b2937f..f764e108a 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt7996/main.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7996/main.c
+@@ -4499,17 +4499,6 @@ out:
+ 	return ret;
+ }
+ 
+-static struct mtk_wed_device *
+-mt7996_sta_wed(struct mt7996_dev *dev, struct mt7996_sta_link *msta_link)
+-{
+-	if (dev->hif2 &&
+-	    ((is_mt7996(&dev->mt76) && msta_link->wcid.phy_idx == MT_BAND2) ||
+-	     (is_mt7992(&dev->mt76) && msta_link->wcid.phy_idx == MT_BAND1)))
+-		return &dev->mt76.mmio.wed_hif2;
+-
+-	return &dev->mt76.mmio.wed;
+-}
+-
+ struct mt7996_flow_wcid {
+ 	struct mtk_wed_device *wed;
+ 	u16 idx;
+@@ -4535,7 +4524,7 @@ mt7996_sta_flow_wcids(struct mt7996_dev *dev, struct ieee80211_sta *sta,
+ 		if (!msta_link)
+ 			continue;
+ 
+-		wed = mt7996_sta_wed(dev, msta_link);
++		wed = mt7996_band_wed(dev, msta_link->wcid.phy_idx);
+ 		if (!mtk_wed_device_active(wed))
+ 			continue;
+ 
+@@ -4670,7 +4659,7 @@ mt7996_net_fill_forward_path(struct ieee80211_hw *hw,
+ 	    msta_link->wcid.idx >= mt7996_wtbl_sta_limit(dev))
+ 		return -EIO;
+ 
+-	wed = mt7996_sta_wed(dev, msta_link);
++	wed = mt7996_band_wed(dev, msta_link->wcid.phy_idx);
+ 
+ 	if (!mtk_wed_device_active(wed) &&
+ 	    !mt76_npu_device_active(&dev->mt76))
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7996/mt7996.h b/drivers/net/wireless/mediatek/mt76/mt7996/mt7996.h
+index a09d560f4..209169821 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt7996/mt7996.h
++++ b/drivers/net/wireless/mediatek/mt76/mt7996/mt7996.h
+@@ -1329,6 +1329,18 @@ static inline u8 mt7996_max_interface_num(struct mt7996_dev *dev)
+ 		   MT7996_WTBL_BMC_SIZE);
+ }
+ 
++/* the WED that takes the frames from the PPE to a station of this band */
++static inline struct mtk_wed_device *
++mt7996_band_wed(struct mt7996_dev *dev, u8 band_idx)
++{
++	if (dev->hif2 &&
++	    ((is_mt7996(&dev->mt76) && band_idx == MT_BAND2) ||
++	     (is_mt7992(&dev->mt76) && band_idx == MT_BAND1)))
++		return &dev->mt76.mmio.wed_hif2;
++
++	return &dev->mt76.mmio.wed;
++}
++
+ static inline u16 mt7996_wtbl_size(struct mt7996_dev *dev)
+ {
+ 	return (dev->wtbl_size_group << 8) + MT7996_WTBL_BMC_SIZE;

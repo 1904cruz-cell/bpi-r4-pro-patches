@@ -1,0 +1,181 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 12:08:31 +0000
+Subject: [PATCH 33/42] tops: promise each direction a part of the buffer pool
+
+Both schedulers queue from one pool of 3072 frames, and each of them may
+take what the other does not hold. A direction whose senders do not slow
+down therefore takes nearly all of it. On an R4 Pro with 850/50 Mbit/s,
+a UDP upload of 60 Mbit/s held 3050 frames. The download was left with
+the minimum of 64, which is 0.9 ms at its rate, and 8 TCP downloads fell
+from about 800 to 443 Mbit/s. Pings were not affected.
+
+Promise half of the pool to the two directions in the ratio of their
+rates. The other half still goes to whoever needs it. At 850/50 Mbit/s
+the download can always queue 1451 frames and the upload 84. If a
+direction has no rate or less than 4096 kbit/s, the parts are equal.
+
+One direction alone can now queue 2988 (850/50, download) or 2304 frames
+(equal rates) instead of 3072. In a model with CUBIC flows this made no
+difference to the throughput at 850 Mbit/s, 5 Gbit/s and 8 Gbit/s.
+
+Signed-off-by: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+---
+ README.md   |  5 +++++
+ aqm.h       | 22 ++++++++++++++++++++++
+ test/test.c | 42 ++++++++++++++++++++++++++++++++++++++++++
+ tops.c      | 11 +++++++++--
+ 4 files changed, 78 insertions(+), 2 deletions(-)
+
+diff --git a/README.md b/README.md
+index f3fcd2f..456f251 100644
+--- a/README.md
++++ b/README.md
+@@ -84,6 +84,11 @@ back over the frame before TX. The per-frame records of the schedulers stay in t
+ taken only if they are page aligned and below 4 GiB. Every core checks them again at start, so that no TDMA or HPDMA
+ address can point outside the chunks.
+ 
++Half of the cap is promised to the two directions in the ratio of their rates, and the other half goes to whoever needs
++it. At 850/50 Mbit/s and with 3072 frames the download can always queue 1451 frames and the upload 84. Without this
++an upload that does not slow down (UDP above the configured rate) filled the whole pool and left 64 frames to the
++download, 0.9 ms at 850 Mbit/s. On an R4 Pro that brought 8 TCP downloads from about 800 down to 443 Mbit/s.
++
+ Frames larger than 1536 bytes are dropped and counted.
+ 
+ ### Per frame
+diff --git a/aqm.h b/aqm.h
+index 8b7f8d6..75a1b85 100644
+--- a/aqm.h
++++ b/aqm.h
+@@ -134,6 +134,28 @@ struct aqm {
+ /* the record of packet id */
+ #define QP(q, id)	((struct aqm_pkt *)((q)->pbase + ((u32)(id) << (q)->pshift)))
+ 
++/*
++ * Both schedulers queue from one pool of pool frames. Half of it is promised to the directions in the ratio of their
++ * rates, the other half goes to whoever needs it. If one of them has no rate or less than 4096 kbit/s, the parts are
++ * equal. aqm_promise(): frames promised to the direction with rate a (kbit/s) when the other one has rate b
++ */
++static inline u32 aqm_promise(u32 pool, u32 a, u32 b)
++{
++	a >>= 12;	/* no overflow below, with a pool of up to 4096 frames */
++	b >>= 12;
++	if (!a || !b)
++		a = b = 1;
++	return pool / 2 * a / (a + b);
++}
++
++/* the cap of one direction, when the other holds queued frames and has been promised others (at least 64) */
++static inline u32 aqm_room(u32 pool, u32 queued, u32 others)
++{
++	if (queued < others)
++		queued = others;
++	return pool > queued + 64 ? pool - queued : 64;
++}
++
+ void aqm_cfg_law(struct aqm_cfg *c);
+ void aqm_init(struct aqm *q, const struct aqm_cfg *c, u32 ackf, void (*drop)(void *, u32, u32), void *ctx);
+ void aqm_pool(struct aqm *q, void *base, u32 shift, u32 n);
+diff --git a/test/test.c b/test/test.c
+index bca1c69..784d5e5 100644
+--- a/test/test.c
++++ b/test/test.c
+@@ -1893,6 +1893,47 @@ static void t_sta_moves(void)
+ 	CHECK(i == 5, "%u of 5 frames", i);
+ }
+ 
++/* the pool of both directions: what each is promised, and how much each may take */
++static void t_promise(void)
++{
++	static const u32 rates[] = { 0, 1, 4095, 4096, 50000, 850000, 2200000, 10000000, 0xffffffffu };
++	u32 pool, i, k, n, bad = 0;
++
++	CHECK(aqm_promise(3072, 850000, 50000) == 1451 && aqm_promise(3072, 50000, 850000) == 84, "%u and %u",
++	      aqm_promise(3072, 850000, 50000), aqm_promise(3072, 50000, 850000));
++	CHECK(aqm_promise(3072, 0, 0) == 768 && aqm_promise(3072, 0, 50000) == 768 && aqm_promise(3072, 50000, 0) == 768,
++	      "a direction without a rate");
++	for (pool = 64; pool <= 3200; pool++)
++		for (i = 0; i < 9; i++)
++			for (k = 0; k < 9; k++) {
++				u32 a = aqm_promise(pool, rates[i], rates[k]), b = aqm_promise(pool, rates[k], rates[i]);
++
++				bad += a + b > pool / 2 || a + b + 1 < pool / 2 - (pool & 1);
++				bad += rates[i] > rates[k] && rates[k] >= 4096 && a < b;
++			}
++	CHECK(!bad, "%u of the promises", bad);
++
++	/* two directions that take and give at random: together never above the pool, and the promise is always there */
++	for (n = 0; n < 200; n++) {
++		u32 ra = rnd() % 10000000, rb = rnd() % 10000000, q[2] = { 0, 0 }, pr[2];
++
++		pool = 400 + rnd() % 2801;
++		pr[0] = aqm_promise(pool, ra, rb);
++		pr[1] = aqm_promise(pool, rb, ra);
++		for (i = 0; i < 20000; i++) {
++			u32 r = rnd(), d = r & 1, room = aqm_room(pool, q[d ^ 1], pr[d ^ 1]);
++
++			bad += room < pr[d] || room < 64;
++			if (r >> 1 & 1)
++				q[d] = r >> 2 & 1 ? room : q[d] < room ? q[d] + 1 : q[d];
++			else
++				q[d] -= q[d] ? (r >> 3) % q[d] >> 4 : 0;
++			bad += q[0] + q[1] > pool + 64;
++		}
++	}
++	CHECK(!bad, "%u times too much or too little room", bad);
++}
++
+ /* a look at port @p, whose ring has @used frames: the stations that are held then */
+ static u32 ring_at(u32 p, u32 crx, u32 used)
+ {
+@@ -2042,6 +2083,7 @@ int main(void)
+ 	t_sta_target();
+ 	t_sta_share();
+ 	t_sta_starved();
++	t_promise();
+ 	t_ring();
+ 	t_sta_share_much();
+ 	t_sta_turns();
+diff --git a/tops.c b/tops.c
+index 9134cae..15d46fa 100644
+--- a/tops.c
++++ b/tops.c
+@@ -1036,6 +1036,12 @@ static void sched_target(struct aqm_cfg *ac, u32 rate)
+ 	ac->l4s_step = l4s * MHZ;
+ }
+ 
++/* frames of the pool that direction d must leave to the other one */
++static u32 sched_others(u32 d)
++{
++	return aqm_promise(CFG->cap, d ? CFG->rate_up : CFG->rate_down, d ? CFG->rate_down : CFG->rate_up);
++}
++
+ /* the station of a frame in the chip's numbers (MTK_FOE_WINFO_WCID_V3 in RX word 6), 0: none with a limit */
+ static u32 frame_sta(u32 id, u32 port)
+ {
+@@ -1153,6 +1159,7 @@ static void sched_core(u32 core, u32 d, u32 *wl)
+ 	u32 hperr = 0, nxt[2], upto[2], h[2], order, got, waits = 0, t_wait = 0;
+ 	u32 rate = d ? CFG->rate_down : CFG->rate_up, oh = CFG->overhead, epoch = rd(C_EPOCH);
+ 	u32 done = d && POOL->dram && page_ok(CFG->done) ? CFG->done : 0, t_sta = 0, last_sta = 0;
++	u32 others = sched_others(d);
+ 	struct looks look = { .room = QN - 1 };
+ 	struct pacer pc;
+ 	u8 qids[16];
+@@ -1189,8 +1196,7 @@ static void sched_core(u32 core, u32 d, u32 *wl)
+ 		loops++;
+ 		wdt_kick(core, wl);
+ 		aqm_tick(q, now);
+-		/* one pool for both directions: this one may use what the other does not hold (at least 64) */
+-		ac->cap = CFG->cap > ob + 64 ? CFG->cap - ob : 64;
++		ac->cap = aqm_room(CFG->cap, ob, others);
+ 		if (done && now - t_sta > STA_EVERY) {
+ 			struct stas *l = STAQ;
+ 
+@@ -1351,6 +1357,7 @@ static void sched_core(u32 core, u32 d, u32 *wl)
+ 				pacer_rate(&pc, rate);
+ 				sched_target(ac, rate);
+ 			}
++			others = sched_others(d);
+ 			for (k = 0; k < 12; k++)
+ 				wr(st + 4 * k, s[k]);
+ 			wr(st + 4 * S_SC_PACEWAIT, pacewait);

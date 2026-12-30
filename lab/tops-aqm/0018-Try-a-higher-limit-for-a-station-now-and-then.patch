@@ -1,0 +1,180 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 18:42:02 +0000
+Subject: [PATCH 18/42] Try a higher limit for a station now and then
+
+The limit is three times what comes back at once. A chip that has as
+many A-MPDUs of a station ready splits what it holds among them, so each
+is a third of the limit, whatever the limit is. One that got too low, as
+other stations took their turns, then stays there. In a model with up to
+five unlike stations and two A-MPDUs prepared besides the one in the
+air, one of them lost more than 20 % for good in a third of the cases.
+
+So double it for 80 ms. If more comes back at once in this second than
+in the one before, do so again in the next one. Else wait 1, 3 and then
+7 s, as the wait in the chip doubles as well for that time. With a try
+in each second the 95th percentile of it went from 26 to 50 ms in the
+model for one station, and like this it stays as it was.
+
+Found in a review, with a fixed try in each second as the proposal.
+
+Signed-off-by: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+---
+ sta.c       | 24 +++++++++++++++++++++++-
+ sta.h       |  8 ++++++--
+ test/test.c | 39 +++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 68 insertions(+), 3 deletions(-)
+
+diff --git a/sta.c b/sta.c
+index ccc9a56..8f0dc2a 100644
+--- a/sta.c
++++ b/sta.c
+@@ -59,6 +59,8 @@ u32 sta_get(struct stas *l, u32 wcid, u32 port)
+ 	s->bad = s->off = 0;
+ 	s->cnt = s->peak[0] = s->peak[1] = 0;
+ 	s->last = s->burst[0] = s->burst[1] = 0;
++	s->wait = 1;		/* no try while the first frames of a download come back */
++	s->gap = 0;
+ 	if (wcid >= l->top)
+ 		l->top = wcid + 1;
+ 	return k;
+@@ -97,7 +99,7 @@ void sta_sent(struct stas *l, u32 k, u32 now)
+ 
+ /*
+  * what the chip sends in the target time, at the highest rate of the last 1 to 2 s, but not less than l->bursts times
+- * what comes back at once
++ * what comes back at once, and twice that during a try (sta_try())
+  */
+ static void sta_limit(struct stas *l, struct sta *s)
+ {
+@@ -106,6 +108,8 @@ static void sta_limit(struct stas *l, struct sta *s)
+ 	if (s->cnt > peak)
+ 		peak = s->cnt;
+ 	burst = s->burst[0] > s->burst[1] ? s->burst[0] : s->burst[1];
++	if (!s->wait && l->windows % STA_WINDOWS < STA_TRY)
++		burst *= 2;
+ 	if (!peak || !l->target || s->off) {
+ 		s->lim = 0;
+ 		return;
+@@ -147,6 +151,23 @@ static void sta_stall(struct stas *l, u32 k, u32 now)
+ 	l->st.probes++;
+ }
+ 
++/*
++ * A second is over. If it began with a try and more came back at once than in the one before, the limit was too low: try
++ * again. Else wait longer from time to time, as a try costs latency.
++ */
++static void sta_try(struct sta *s)
++{
++	if (s->wait) {
++		s->wait--;
++		return;
++	}
++	if (s->burst[0] > s->burst[1] + s->burst[1] / 8)
++		s->gap = 0;
++	else if (s->gap < STA_TRY_GAP)
++		s->gap = 2 * s->gap + 1;
++	s->wait = s->gap;
++}
++
+ static void sta_window(struct stas *l)
+ {
+ 	u32 k, p, sum[2] = { 0, 0 }, over[2] = { 0, 0 };
+@@ -183,6 +204,7 @@ static void sta_window(struct stas *l)
+ 			s->peak[0] = s->cnt;
+ 		s->cnt = 0;
+ 		if (!(l->windows % STA_WINDOWS)) {
++			sta_try(s);
+ 			s->peak[1] = s->peak[0];
+ 			s->peak[0] = 0;
+ 			s->burst[1] = s->burst[0];
+diff --git a/sta.h b/sta.h
+index 78eee62..92c6efe 100644
+--- a/sta.h
++++ b/sta.h
+@@ -14,7 +14,8 @@
+  *   then nothing, there was nothing else in the chip (sta_stall()).
+  * - The chip sends A-MPDUs, and other stations between them. A limit from the rate alone may be too low for that: fewer
+  *   frames come back then, and the limit goes down with them. So it is at least STA_BURSTS times what comes back at once.
+- *   That shrinks more slowly than the limit does, and so gets it up again.
++ *   With as many A-MPDUs prepared in the chip, each is that part of the limit, whatever the limit is, and a low one would
++ *   stay. So there is a try with twice as many for 80 ms now and then, and the limit follows if more comes back at once.
+  * - The limit comes from what came back in the last 1 to 2 s. Nothing for so long: no limit. So a kernel that does not
+  *   see the events, or a station that sleeps, ends up without a limit and never without frames.
+  * - When this has to correct much of what it counted, for two seconds, then frames and events do not match (more than
+@@ -51,6 +52,8 @@
+ #define STA_LIM_MIN	64u		/* one A-MPDU of a slow station */
+ #define STA_LIM_MAX	2048u
+ #define STA_BURSTS	3u		/* A-MPDUs: one in the air, one that the chip has prepared, and one more */
++#define STA_TRY		4u		/* so many windows at the start of a second have twice the A-MPDUs, */
++#define STA_TRY_GAP	7u		/* after up to so many seconds without */
+ #define STA_PROBE	32u
+ #define STA_EST_MAX	0x3fffu		/* more than the tokens of a port */
+ 
+@@ -74,7 +77,8 @@ struct sta {
+ 	u32 in, fixed;	/* in this second: frames to it, and frames taken off est because they were not there */
+ 	u8 bad;		/* seconds in which that was too much */
+ 	u8 off;		/* seconds without a limit */
+-	u16 pad;
++	u8 wait;	/* seconds without a try from now on */
++	u8 gap;		/* and after the next one */
+ };
+ 
+ struct sta_stats {
+diff --git a/test/test.c b/test/test.c
+index 54c0dad..5e80fe4 100644
+--- a/test/test.c
++++ b/test/test.c
+@@ -1209,6 +1209,44 @@ static void t_sta_turns(void)
+ 			}
+ }
+ 
++/*
++ * The chip splits what it has of a station in three A-MPDUs of up to 87 frames at once, and sends one every 20 ms. Each
++ * is a third of the limit, so a low one stays, unless there is a try. When there is nothing to gain, tries are rare
++ */
++static void t_sta_grows(void)
++{
++	u32 i, k, n, high = 0, back[3] = { 22, 22, 22 };
++
++	sim_init(16000, 0);
++	for (i = 0; i < 40 * 1000; i++) {	/* 20 s */
++		sta_look(&SL, page, sim_now += SIM_LOOK * MHZ);
++		k = sta_get(&SL, 1, 0);
++		if (i < 2)
++			continue;
++		if (i == 2)
++			for (n = 0; n < 66; n++)
++				sta_sent(&SL, k, sim_now);
++		if (i % 40 == 39) {
++			page[STA_PAGE_CNT + 1] += back[0];
++			page[STA_EVENTS]++;
++			back[0] = back[1];
++			back[1] = back[2];
++			back[2] = 0;
++			sta_look(&SL, page, sim_now += SIM_LOOK * MHZ);
++			for (n = 0; !(SL.hold >> k & 1) && n < 1000; n++)
++				sta_sent(&SL, k, sim_now);
++			n = SL.s[k].est > back[0] + back[1] ? SL.s[k].est - back[0] - back[1] : 0;
++			back[2] = n < 87 ? n : 87;
++		}
++		page[STA_USED] = SL.s[k].est;
++		high += i >= 20 * 1000 && SL.s[k].lim > 3 * 87;
++	}
++	printf("  a limit of 66 that has to grow: %u, at once %u, high for %.1f %% of the time\n", SL.s[k].lim, back[2],
++	       high / 200.);
++	CHECK(back[2] == 87 && SL.s[k].lim >= 3 * 87, "%u at once, limit %u", back[2], SL.s[k].lim);
++	CHECK(high < 20 * 1000 / 25, "high for %u of 20000 looks", high);
++}
++
+ /* a slow and a fast station at one port, and one that sends little: each has its own limit */
+ static void t_sta_each(void)
+ {
+@@ -1561,6 +1599,7 @@ int main(void)
+ 	}
+ 	t_sta_target();
+ 	t_sta_turns();
++	t_sta_grows();
+ 	t_sta_each();
+ 	t_sta_jump();
+ 	t_sta_wrong();

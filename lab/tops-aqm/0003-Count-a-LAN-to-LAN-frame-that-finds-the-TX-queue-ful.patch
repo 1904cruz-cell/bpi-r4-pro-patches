@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 15:01:31 +0000
+Subject: [PATCH 03/42] Count a LAN to LAN frame that finds the TX queue full
+
+Such a frame is dropped, but it went into the count of the frames sent on
+without AQM, so no counter showed the loss. Count it with the other hits
+of a full TX queue instead (S_SC_TXQFULL).
+
+Signed-off-by: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+---
+ tops.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/tops.c b/tops.c
+index 7485dd6..322f035 100644
+--- a/tops.c
++++ b/tops.c
+@@ -958,6 +958,7 @@ static void sched_core(u32 core, u32 d, u32 *wl)
+ 					tt = rd(TXQ_T(d));
+ 				if (th - tt >= QN - 1) {
+ 					on_drop(&sc, id, DR_OVER);
++					txqfull++;
+ 				} else {
+ 					u32 e2 = TXQ(d) + (th % QN) * 8;
+ 
+@@ -966,8 +967,8 @@ static void sched_core(u32 core, u32 d, u32 *wl)
+ 					th++;
+ 					memw();
+ 					wr(TXQ_H(d), th);
++					byp++;
+ 				}
+-				byp++;
+ 				continue;
+ 			}
+ 			p.w0 = w0;

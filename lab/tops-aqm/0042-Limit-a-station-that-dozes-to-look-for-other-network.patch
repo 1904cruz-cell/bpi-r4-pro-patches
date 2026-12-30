@@ -1,0 +1,500 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 07:41:28 +0000
+Subject: [PATCH 42/42] Limit a station that dozes to look for other networks
+
+A Wi-Fi station that looks for other networks leaves the channel for a
+while, and most likely tells the AP that it dozes. On an R4 Pro a
+desktop did so for 100 ms of every 218 ms, for 8 s, every five minutes.
+The chip then keeps about 128 frames of the station and drops all others. UDP with 50 Mbit/s
+lost 18.5 % of its frames, in each of 34 dozes all but the first 132 to
+139. With 10 Mbit/s, or past the PPE through Linux, it lost next to
+nothing. The four TCP flows of a download went from 1870 frames in
+flight to about 120, as there were losses again whenever they had more
+than 128, from 770 to 45 Mbit/s, and needed 10 s to recover.
+
+A frame past the CPU cannot wait in Linux for the station, so it has to
+wait here. A station that gets none of its frames for 35 ms (five
+stations in a full channel take turns of 29 ms) has a limit of 112
+frames, until it has not done so for a second. Only the first doze costs
+frames then. The queue in aqm.c takes the rest.
+
+In a model with CUBIC, a round trip of 5, 15 and 25 ms and TX free
+events that come 1 ms late, 210, 90 and 53 Mbit/s during the search
+become 365, 364 and 354. With events 2 ms late it is 247 to 251. A radio
+that only takes 750 Mbit/s gets 245 to 248, or 182 to 191.
+
+The dropped frames come back as well, which hides a doze as long as the
+sender does not slow down. So short dozes are not seen, and nothing
+changes for them: in the model 60 ms help a little, and 40 ms not at
+all.
+
+A doze is no reason to doubt the count, so sta_stall() waits longer
+then, but it still puts a wrong count right.
+
+Off by default, bit 20 of command 0x28 turns it on, with or without a
+target. The dozes are always counted. Word 32 of the statistics shows all
+bits of the command now.
+
+Signed-off-by: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+---
+ README.md   |   2 +-
+ sta.c       |  51 ++++++++++++++++++--
+ sta.h       |  28 +++++++++--
+ test/test.c | 135 ++++++++++++++++++++++++++++++++++++++++++++++++----
+ tops.c      |   4 +-
+ 5 files changed, 201 insertions(+), 19 deletions(-)
+
+diff --git a/README.md b/README.md
+index b2ee081..13839eb 100644
+--- a/README.md
++++ b/README.md
+@@ -166,7 +166,7 @@ mtk-npu sends these to the management core. The reply is 0x300 + cmd.
+ | 0x1c | DRAM chunk: page aligned address below 4 GiB \| index 0 or 1, address 0 removes it |
+ | 0x1d | frames for info ports shorter than this (bytes) get a dropped frame in front when they need one, also while running; 0 = never (default 1024) |
+ | 0x27 | page aligned address below 4 GiB of the page with what the Wi-Fi chip is done with, 0 removes it (reply 0x10 while running, 0x11 for a bad address) |
+-| 0x28 | us that downloads to one Wi-Fi station may wait in the chip, also while running; 0 = only count (default). Bits 18:16: at least so many A-MPDUs, 0 = 3. Bit 19: the last of them by the station's share of the radio (reply 0x12 above 50000, 0x13 without the page) |
++| 0x28 | us that downloads to one Wi-Fi station may wait in the chip, also while running; 0 = only count (default). Bits 18:16: at least so many A-MPDUs, 0 = 3. Bit 19: the last of them by the station's share of the radio. Bit 20: a limit of 112 frames for a station that dozes, as it looks for other networks (reply 0x12 above 50000, 0x13 without the page) |
+ | 0x1e | test: bits 15:0: final ports whose frames go there without QDMA, also while running; 0 = none (default). For the Wi-Fi ports 8 and 9 with the page: when the WDMA ring of one is full, downloads to its stations wait, and frames from the LAN to them are dropped. Bit 17: only count that. Counters: S_SC_RING in tops.c |
+ | 0x1f | test, with the frames in DRAM, only while stopped: 1 = the RX cores read the head of a frame where it lies, through the core's data cache, without the copy into the packet SRAM (map.S); 3 = the same, and each head is compared with a copy made right after: the words the core kept and the line as its cache still holds it (as slow as with the copy; words 116 to 119 in the DTCM of RX core 0 and 1: heads compared, heads that differed, id and word of the last one, the bits that differed; padded frames are not compared); 0 = with the copy (default). State at the last start: word 8 there (1 on, 2 not possible); an exception of such a core: words 112 to 115, cleared when a core turns the map on, and the last one that was cleared: words 108 to 111 (anything after power-on). A core that takes an exception while it turns the map on never reports running, and the start fails with 0x200 |
+ | 0x20 | start: TDMA set-up, a few frames of its own to find the ring that is next (reply 0x400 if one is lost), cores run, then TOPS LIVE to the host |
+diff --git a/sta.c b/sta.c
+index aa38b15..f03abd5 100644
+--- a/sta.c
++++ b/sta.c
+@@ -4,9 +4,15 @@
+ 
+ void sta_target(struct stas *l, u32 target)
+ {
++	u32 k;
++
+ 	l->target = (target & 0xffff) > STA_TARGET_MAX ? STA_TARGET_MAX : target & 0xffff;
+ 	l->bursts = target >> 16 & 7 ? target >> 16 & 7 : STA_BURSTS;
+ 	l->share = !!(target & STA_SHARE);
++	if (l->doze && !(target & STA_DOZE))
++		for (k = 1; k < STA_N; k++)
++			l->s[k].doze = 0;
++	l->doze = !!(target & STA_DOZE);
+ }
+ 
+ void sta_init(struct stas *l, u32 mhz, u32 target, u32 now)
+@@ -31,6 +37,7 @@ static void sta_clear(struct stas *l, u32 k)
+ 
+ 	s->est = 0;
+ 	s->probe = 0;
++	s->quiet = 0;
+ 	l->hold &= ~(1u << k);
+ }
+ 
+@@ -56,6 +63,7 @@ u32 sta_get(struct stas *l, u32 wcid, u32 port)
+ 	s->fresh = 1;
+ 	s->idle = 0;
+ 	s->lim = 0;
++	s->doze = 0;
+ 	s->in = s->fixed = 0;
+ 	s->bad = s->off = 0;
+ 	s->cnt = s->peak[0] = s->peak[1] = 0;
+@@ -122,6 +130,12 @@ static u32 sta_floor(const struct stas *l, const struct sta *s, u32 burst)
+ 	return more > burst + burst / 2 ? more : burst + burst / 2;
+ }
+ 
++/* a station that dozed a short time ago may do so at any time */
++static u32 sta_doze_limit(const struct sta *s, u32 lim)
++{
++	return s->doze && !s->off && (!lim || lim > STA_DOZE_LIM) ? STA_DOZE_LIM : lim;
++}
++
+ /*
+  * what the chip sends in the target time, at the highest rate of the last 1 to 2 s, but not less than sta_floor() of
+  * what comes back at once, and of twice that during a try (sta_try())
+@@ -136,7 +150,7 @@ static void sta_limit(struct stas *l, struct sta *s)
+ 	if (!s->wait && l->windows % STA_WINDOWS < STA_TRY)
+ 		burst *= 2;
+ 	if (!peak || !l->target || s->off) {
+-		s->lim = 0;
++		s->lim = sta_doze_limit(s, 0);
+ 		return;
+ 	}
+ 	if (peak > 0xffff)
+@@ -149,6 +163,31 @@ static void sta_limit(struct stas *l, struct sta *s)
+ 		s->lim = STA_LIM_MIN;
+ 	if (s->lim > STA_LIM_MAX)
+ 		s->lim = STA_LIM_MAX;
++	s->lim = sta_doze_limit(s, s->lim);
++}
++
++/* a look at a station from which @n frames came back: does it doze? */
++static void sta_quiet(struct stas *l, struct sta *s, u32 n)
++{
++	if (n || s->est < STA_DOZE_MIN) {
++		s->quiet = 0;
++		return;
++	}
++	if (s->quiet < STA_DOZE_LOOKS) {
++		if (++s->quiet < STA_DOZE_LOOKS)
++			return;
++		l->st.dozes++;
++	}
++	if (!l->doze)
++		return;
++	s->doze = STA_DOZE_TIME;
++	sta_limit(l, s);
++}
++
++/* a doze is no stall. But once something came back after a probe it is over, or the count is wrong: see sta_stall() */
++static u32 sta_patience(const struct sta *s)
++{
++	return s->doze && !(s->probe && s->back) ? STA_DOZE_STALL : STA_STALL;
+ }
+ 
+ /*
+@@ -248,6 +287,8 @@ static void sta_window(struct stas *l)
+ 				s->off = STA_OFF;
+ 			}
+ 		}
++		if (s->doze)
++			s->doze--;
+ 		sta_limit(l, s);
+ 		if (!s->lim)
+ 			s->probe = 0;
+@@ -294,7 +335,7 @@ void sta_look(struct stas *l, const u32 *page, u32 now)
+ 			l->blind = 1;
+ 			l->hold = 0;
+ 			for (k = 1; k < STA_N; k++)
+-				l->s[k].lim = l->s[k].probe = 0;
++				l->s[k].lim = l->s[k].probe = l->s[k].doze = 0;
+ 		}
+ 		sta_held(l, now);
+ 		return;
+@@ -366,6 +407,7 @@ void sta_look(struct stas *l, const u32 *page, u32 now)
+ 			if (!s->lim)
+ 				sta_limit(l, s);	/* the first frames of a download: do not wait for the window */
+ 		}
++		sta_quiet(l, s, n);
+ 		if (l->port[s->port].drain) {
+ 			l->hold |= 1u << k;
+ 			s->t_out = now;
+@@ -373,14 +415,15 @@ void sta_look(struct stas *l, const u32 *page, u32 now)
+ 			if (!s->lim) {
+ 				l->hold &= ~(1u << k);
+ 			} else if (!s->probe && s->est <= s->lim - s->lim / 8) {
+-				if (n && l->target && sta_starved(l, s, n, burst) && s->lim < STA_LIM_MAX) {
++				if (n && l->target && !s->doze && sta_starved(l, s, n, burst) &&
++				    s->lim < STA_LIM_MAX) {
+ 					/* the chip may have run out of frames before we heard of it */
+ 					s->peak[0] = 2 * (s->lim * STA_WINDOW / l->target);
+ 					sta_limit(l, s);
+ 					l->st.starved++;
+ 				}
+ 				l->hold &= ~(1u << k);
+-			} else if (now - s->t_out > STA_STALL * l->mhz) {
++			} else if (now - s->t_out > sta_patience(s) * l->mhz) {
+ 				sta_stall(l, k, now);
+ 			}
+ 		} else if (!s->probe && s->lim && s->est >= s->lim) {
+diff --git a/sta.h b/sta.h
+index 26ed2a8..71ff2e0 100644
+--- a/sta.h
++++ b/sta.h
+@@ -25,6 +25,11 @@
+  *   see the events, or a station that sleeps, ends up without a limit and never without frames.
+  * - When this has to correct much of what it counted, for two seconds, then frames and events do not match (more than
+  *   one frame in a token, say): no limit for this station for STA_OFF.
++ * - A station may leave the channel for 100 ms, to look for other networks, and the chip takes it for asleep. The chip
++ *   then keeps STA_DOZE_KEEP frames of it and drops all others, five times a second as long as the search goes on. So with
++ *   bit 20 of the target, a station that has frames in the chip and gets none of them for STA_DOZE_LOOKS has a limit below
++ *   that, until this has not happened for STA_DOZE_TIME. Only the first time costs frames then. This works without a
++ *   target, too. The dropped frames come back as well, and hide it as long as the sender does not slow down: TCP does.
+  * - What went into the chip before this program was started is not in the count, and as long as frames wait for the station
+  *   it would never be. So a port that has many tokens in use then gets nothing until they are free, or for STA_DRAIN.
+  * - A port that was started again has nothing of what went in before. And without a good copy of the page for STA_BLIND
+@@ -64,15 +69,25 @@
+ #define STA_PROBE	32u
+ #define STA_EST_MAX	0x3fffu		/* more than the tokens of a port */
+ 
++#define STA_DOZE	(1u << 20)	/* in the target: a limit for stations that doze */
++#define STA_DOZE_KEEP	128u		/* the chip drops what a dozing station has beyond that (MT7996) */
++#define STA_DOZE_LIM	112u		/* and there may be some from the CPU, which are not in the count */
++#define STA_DOZE_MIN	16u		/* frames in the chip: fewer may be an error */
++#define STA_DOZE_LOOKS	70u		/* 35 ms at 500 us each: longer than a turn of five stations */
++#define STA_DOZE_TIME	50u		/* windows */
++#define STA_DOZE_STALL	250000u		/* us, as STA_STALL */
++
+ /* sta_ring() */
+ #define RING_N		1024u		/* MTK_WED_WDMA_RING_SIZE of the driver */
+ #define RING_FULL	64u		/* frames; no more than 3 were seen as long as the chip takes them */
+ 
+ struct sta {
+ 	u16 wcid;
+-	u8 used;
+-	u8 port;	/* 0: WDMA0, 1: WDMA1 */
+-	u8 fresh;	/* done is not known yet */
++	u8 used : 1;
++	u8 port : 1;	/* 0: WDMA0, 1: WDMA1 */
++	u8 fresh : 1;	/* done is not known yet */
++	u8 quiet;	/* looks in which none of the frames in the chip came back */
++	u8 doze;	/* windows for which it still counts as dozing */
+ 	u8 idle;	/* windows without a frame to it */
+ 	u8 probe;	/* held, nothing came back: got frames all the same */
+ 	u8 allow;	/* that many are left of them */
+@@ -103,6 +118,7 @@ struct sta_stats {
+ 	u32 restarts;	/* of a port */
+ 	u32 off;	/* a station got no limit for STA_OFF */
+ 	u32 blind;	/* no copy of the page for STA_BLIND: all let go */
++	u32 dozes;	/* a station dozed, also counted without STA_DOZE */
+ };
+ 
+ struct stas {
+@@ -110,6 +126,7 @@ struct stas {
+ 	u32 target;	/* us, 0: only count */
+ 	u32 bursts;	/* and at least so many times what comes back at once */
+ 	u32 share;	/* the last of them by the station's share of the radio (STA_SHARE) */
++	u32 doze;	/* STA_DOZE: a limit for them, not only a count */
+ 	u32 blind;	/* no page for STA_BLIND */
+ 	u32 hold;	/* the stations that have enough */
+ 	u32 t_look, t_window, windows;
+@@ -136,7 +153,10 @@ struct stas {
+ 	struct sta s[STA_N];
+ };
+ 
+-/* @target: us, up to STA_TARGET_MAX, 0: only count; bits 18:16: l->bursts, 0: STA_BURSTS; bit 19: STA_SHARE */
++/*
++ * @target: us, up to STA_TARGET_MAX, 0: only count; bits 18:16: l->bursts, 0: STA_BURSTS; bit 19: STA_SHARE; bit 20:
++ * STA_DOZE
++ */
+ void sta_init(struct stas *l, u32 mhz, u32 target, u32 now);
+ void sta_target(struct stas *l, u32 target);	/* may change at any time */
+ /* the station with this wcid at this port, 0 if it cannot have a limit */
+diff --git a/test/test.c b/test/test.c
+index eb3eca1..d6b2ac0 100644
+--- a/test/test.c
++++ b/test/test.c
+@@ -1555,6 +1555,10 @@ static struct simsta {
+ 	u32 merge;		/* so many frames share a token and an event */
+ 	u32 ahead;		/* A-MPDUs that the chip has ready besides the one in the air */
+ 	u32 share;		/* stations that take turns in the channel */
++	u32 away, every;	/* it dozes for so many of so many us, and the chip only keeps STA_DOZE_KEEP frames */
++	u32 slows;		/* so many us after a loss the sender stops until frames are sent again, 0: never */
++	u32 t_loss;		/* since the first of them */
++	double drop;		/* the others */
+ 	u32 in_chip, air, t_air;	/* us left */
+ 	u32 ready[2];
+ 	double credit;
+@@ -1563,6 +1567,7 @@ static struct simsta {
+ } sim[SIM_N];
+ static u32 page[1024], sim_now, sim_t, sim_lag;	/* us */
+ static int sim_blind;
++static u32 sim_other;	/* tokens of frames that are not counted, from the CPU */
+ 
+ static void sim_init(u32 target, u32 lag)
+ {
+@@ -1574,6 +1579,7 @@ static void sim_init(u32 target, u32 lag)
+ 	sim_t = 0;
+ 	sim_now = 0xfff00000;			/* and so does the time */
+ 	sim_lag = lag;
++	sim_other = 0;
+ 	sim_blind = 0;
+ 	for (u32 i = 0; i < SIM_N; i++)
+ 		sim[i].merge = sim[i].share = 1;
+@@ -1582,7 +1588,7 @@ static void sim_init(u32 target, u32 lag)
+ 
+ static u32 sim_used(u32 port)
+ {
+-	u32 i, n = 0;
++	u32 i, n = sim_other;
+ 
+ 	for (i = 2 * port; i < 2 * port + 2; i++)
+ 		n += (sim[i].in_chip + sim[i].merge - 1) / sim[i].merge;
+@@ -1596,13 +1602,17 @@ static void sim_run(u32 ms)
+ 	u32 end = sim_t + ms * 1000, i, k;
+ 
+ 	for (i = 0; i < SIM_N; i++)
+-		sim[i].got = sim[i].wait = sim[i].waitn = 0;
++		sim[i].got = sim[i].drop = sim[i].wait = sim[i].waitn = 0;
+ 	for (; sim_t < end; sim_t += SIM_STEP, sim_now += SIM_STEP * MHZ) {
+ 		for (i = 0; i < SIM_N; i++) {
+ 			struct simsta *s = &sim[i];
++			u32 dozes = s->every && sim_t % s->every < s->away, keep = dozes ? STA_DOZE_KEEP : 2263;
+ 
+ 			/* the scheduler: as much as is offered and the limit allows */
+-			s->credit += s->load * SIM_STEP / 1000;
++			if (s->t_loss)
++				s->t_loss += SIM_STEP;
++			if (!s->slows || s->t_loss <= s->slows)
++				s->credit += s->load * SIM_STEP / 1000;
+ 			while (s->credit >= 1) {
+ 				s->credit--;
+ 				k = sta_get(&SL, 1 + i, i / 2);
+@@ -1612,10 +1622,14 @@ static void sim_run(u32 ms)
+ 				sta_sent(&SL, k, sim_now);
+ 				if (rnd01() < s->lost)
+ 					continue;
+-				if (s->in_chip < 2263)	/* the most seen on an R4 Pro. More is dropped, with an event */
+-					s->in_chip++;
+-				else
+-					s->late[(sim_t / 1000 + sim_lag) % 64]++;
++				s->in_chip++;
++			}
++			if (s->in_chip > keep) {	/* 2263: the most seen on an R4 Pro. More is dropped, with an event */
++				s->late[(sim_t / 1000 + sim_lag) % 64] += s->in_chip - keep;
++				s->drop += s->in_chip - keep;
++				s->in_chip = keep;
++				if (!s->t_loss)
++					s->t_loss = 1;
+ 			}
+ 			/* the radio: A-MPDUs of up to 5.4 ms and 256 frames, 0.4 ms between them */
+ 			if (s->t_air) {
+@@ -1625,11 +1639,12 @@ static void sim_run(u32 ms)
+ 
+ 					s->in_chip -= n;
+ 					s->got += n;
++					s->t_loss = 0;
+ 					s->late[(sim_t / 1000 + sim_lag) % 64] += n;
+ 					s->air = 0;
+ 				}
+ 			}
+-			if (!s->t_air && s->rate && s->in_chip) {
++			if (!s->t_air && s->rate && s->in_chip && !dozes) {
+ 				u32 max = s->rate * 5.4 < 256 ? s->rate * 5.4 + 1 : 256, left = s->in_chip, turn;
+ 
+ 				if (s->ahead) {
+@@ -2303,6 +2318,109 @@ static u32 ring_at(u32 p, u32 crx, u32 used)
+ 	return SL.full;
+ }
+ 
++/*
++ * A station looks for other networks for 7 s, away for 100 ms of each 218 ms, as measured on an R4 Pro. Frames are lost
++ * the first time and then one a doze at most, and it still gets many while it is there. Without STA_DOZE it is only
++ * counted. A sender that does not slow down hides it.
++ */
++static void t_sta_doze_one(u32 target, u32 lag, u32 slows)
++{
++	u32 dozes, on = target & STA_DOZE && slows;
++	double first, got;
++
++	sim_init(target, lag);
++	sim[0].rate = 200;
++	sim[0].load = 70;
++	sim[0].slows = slows;
++	sim_run(2180);
++	CHECK(!SL.st.dozes && !sim[0].drop, "target %#x lag %u: %u dozes too early", target, lag, SL.st.dozes);
++	sim[0].away = 100000;
++	sim[0].every = 218000;
++	sim_run(218);
++	first = sim[0].drop;
++	sim_run(31 * 218);
++	dozes = SL.st.dozes;
++	got = sim[0].got / (31 * 218);
++	printf("  target %#8x, events %u ms late%s: dozed %2u times, %4.0f frames lost, then %6.0f, %2.0f frames/ms\n",
++	       target, lag, slows ? "" : ", UDP", dozes, first, sim[0].drop, got);
++	CHECK(dozes == (slows ? 32 : 0), "target %#x lag %u: %u dozes", target, lag, dozes);
++	CHECK(first > 100, "target %#x lag %u: the first one was free", target, lag);
++	CHECK(on == (sim[0].drop < 32), "target %#x lag %u: %.0f frames lost later", target, lag, sim[0].drop);
++	CHECK(got > 15, "target %#x lag %u: only %.0f frames/ms", target, lag, got);
++	sim[0].every = 0;
++	sim_run(700);
++	CHECK(!on || SL.s[2].lim == STA_DOZE_LIM, "target %#x: limit %u just after", target, SL.s[2].lim);
++	sim_run(600);
++	CHECK(!SL.s[2].doze && (target & 0xffff ? SL.s[2].lim > STA_DOZE_LIM : !SL.s[2].lim), "target %#x: limit %u later",
++	      target, SL.s[2].lim);
++	CHECK(SL.st.dozes == dozes, "target %#x: %u dozes when it was back", target, SL.st.dozes - dozes);
++}
++
++static void t_sta_doze(void)
++{
++	u32 lag, i;
++
++	for (lag = 1; lag <= 2; lag++) {
++		t_sta_doze_one(0, lag, 5000);
++		t_sta_doze_one(STA_DOZE, lag, 5000);
++		t_sta_doze_one(STA_DOZE | 16000, lag, 5000);
++	}
++	t_sta_doze_one(STA_DOZE, 1, 0);
++	/* it sleeps for good: a few frames from time to time, in case the count is wrong, and all when it is back */
++	sim_init(STA_DOZE, 1);
++	sim[0].rate = 200;
++	sim[0].load = 70;
++	sim[0].slows = 5000;
++	sim_run(1000);
++	sim[0].away = sim[0].every = 1u << 31;
++	sim_run(500);
++	sim_run(10000);
++	printf("  asleep for 10 s: %.0f frames lost\n", sim[0].drop);
++	CHECK(sim[0].drop <= 41 * STA_PROBE, "%.0f frames for a station that sleeps", sim[0].drop);
++	sim[0].every = 0;
++	sim_run(100);
++	CHECK(sim[0].got > 40 * 25, "only %.0f frames after it woke up", sim[0].got);
++	/* the count is far too high, and the tokens in use do not show it: a probe has to, with one station and with two */
++	for (i = 1; i <= 2; i++) {
++		sim_init(STA_DOZE, 1);
++		sim[0].rate = sim[1].rate = 200;
++		sim[0].load = 30;
++		sim[1].load = i == 2 ? 30 : 0;
++		sim_run(1000);
++		sim_other = 4000;
++		SL.s[2].est += 1500;
++		sim[0].load = 0;		/* a pause of the sender looks like a doze then */
++		sim_run(50);
++		CHECK(SL.s[2].doze, "%u stations: no doze", i);
++		sim[0].load = 30;
++		sim_run(500);
++		sim_run(1000);
++		printf("  1500 frames too many in the count, %u stations: then %.0f frames/ms\n", i, sim[0].got / 1000);
++		CHECK(sim[0].got > 25 * 1000, "%u stations: only %.0f frames in 1 s", i, sim[0].got);
++	}
++	/* turned off, while it is held: no limit is left after a window */
++	sim_init(STA_DOZE, 1);
++	sim[0].rate = 200;
++	sim[0].load = 70;
++	sim[0].slows = 5000;
++	sim_run(1000);
++	sim[0].away = sim[0].every = 1u << 31;
++	sim_run(100);
++	CHECK(SL.s[2].lim == STA_DOZE_LIM, "limit %u", SL.s[2].lim);
++	sta_target(&SL, 0);
++	sim_run(21);
++	CHECK(!SL.s[2].lim && !SL.s[2].doze && !SL.hold, "turned off: limit %u", SL.s[2].lim);
++	/* five slow stations take turns of 29 ms: none of them dozes */
++	sim_init(STA_DOZE, 2);
++	for (i = 0; i < SIM_N; i++) {
++		sim[i].rate = 16;
++		sim[i].load = 10;
++		sim[i].share = 5;
++	}
++	sim_run(10000);
++	CHECK(!SL.st.dozes, "%u dozes in a full channel", SL.st.dozes);
++}
++
+ /* sta_ring(): a full ring holds the stations at its port, and only these */
+ static void t_ring(void)
+ {
+@@ -2476,6 +2594,7 @@ int main(void)
+ 	}
+ 	t_sta_target();
+ 	t_sta_share();
++	t_sta_doze();
+ 	t_sta_starved();
+ 	t_promise();
+ 	t_ring();
+diff --git a/tops.c b/tops.c
+index cdf2e75..9b66310 100644
+--- a/tops.c
++++ b/tops.c
+@@ -1262,7 +1262,7 @@ static void sta_stats(u32 st, u32 *last)
+ 	struct stas *l = STAQ;
+ 	u32 k;
+ 
+-	wr(st + 4 * S_SC_STA, l->target);
++	wr(st + 4 * S_SC_STA, CFG->sta_us);
+ 	wr(st + 4 * S_SC_STATAG, 0x31415453);
+ 	for (k = 0; k < sizeof(l->st) / 4; k++)
+ 		wr(st + 4 * (S_SC_STAST + k), ((u32 *)&l->st)[k]);
+@@ -2702,7 +2702,7 @@ static u32 command(u32 cmd, u32 arg)
+ 		CFG->done = arg;
+ 		return 0;
+ 	case 0x28:
+-		if ((arg & 0xffff) > STA_TARGET_MAX || arg >> 20)
++		if ((arg & 0xffff) > STA_TARGET_MAX || arg >> 21)
+ 			return 0x12;
+ 		CFG->sta_us = arg;
+ 		return CFG->done ? 0 : 0x13;

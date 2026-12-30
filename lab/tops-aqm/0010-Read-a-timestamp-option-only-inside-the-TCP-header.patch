@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 00:27:12 +0000
+Subject: [PATCH 10/42] Read a timestamp option only inside the TCP header
+
+The option loop of classify() read the length byte behind the kind and
+then stepped over 10 bytes without a look at how much of the header is
+left. For an ACK whose options end in the middle of the timestamps the
+length byte can be the one behind the frame, so what the buffer held
+before decided whether the ACK filter may drop it. Such options are
+broken, a correct sender never makes them. Take the option only if it
+fits into the header.
+
+The new checks fail without the change.
+
+Signed-off-by: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+---
+ parse.h     | 2 +-
+ test/test.c | 9 +++++++++
+ 2 files changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/parse.h b/parse.h
+index 6b9c533..349d490 100644
+--- a/parse.h
++++ b/parse.h
+@@ -141,7 +141,7 @@ static inline __attribute__((always_inline)) void classify_l3(struct frame *f, u
+ 				o++;
+ 				continue;
+ 			}
+-			if (k == 8 && fb(f, o + 1) == 10) {
++			if (k == 8 && o + 10 <= l4 + doff && fb(f, o + 1) == 10) {
+ 				o += 10;
+ 				continue;
+ 			}
+diff --git a/test/test.c b/test/test.c
+index cfd9472..3c690e0 100644
+--- a/test/test.c
++++ b/test/test.c
+@@ -553,6 +553,15 @@ static void t_parse(void)
+ 	len = build(0, 0, 0, 0, 6, 0x18, 0, ts, 12);
+ 	parse_one(0, len, 1, 0, &m);
+ 	CHECK(!(m.flags & PF_PACK), "PSH|ACK is not filterable");
++	/* timestamps that do not fit into the header: never filterable, whatever stands behind the frame */
++	for (i = 0; i < 8; i++) {
++		static const unsigned char cut[2][4] = { { 1, 1, 1, 8 }, { 8, 10, 0, 0 } };
++
++		len = build(0, 0, i & 1, 0, 6, 0x10, 0, cut[i >> 1 & 1], 4);
++		mem[len] = i & 4 ? 10 : 0;
++		parse_one(0, len, 1, 0, &m);
++		CHECK(!(m.flags & PF_PACK), "cut timestamps %u: flags %x", i, m.flags);
++	}
+ 	/* a short frame gets zeros up to 60 or 64 bytes, and nothing else changes */
+ 	for (len = 14; len < 60; len++) {
+ 		struct frame f = { 1024, len, 0, { 0 } };

@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 23:55:52 +0000
+Subject: [PATCH 26/42] Count the wait for a late RX word 7 from the first look
+
+A frame without the done flag in RX word 7 waited up to 2 us in
+rx_words_late() and then TORN_LATE, 3 us, on top: the time was taken
+only behind the first wait. TORN_LATE is meant from the first look, so
+take it there. The frame waits 3 us at most then.
+
+A flag that comes within these 3 us was still counted as a miss, and as
+one that never came. 64 misses switch the first wait off although the
+hardware does set the flag. Look at word 7 once more behind the wait,
+take the miss back and count the frame as a late one.
+
+Signed-off-by: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+---
+ tops.c | 32 ++++++++++++++++++++------------
+ 1 file changed, 20 insertions(+), 12 deletions(-)
+
+diff --git a/tops.c b/tops.c
+index be61e13..0e3b25b 100644
+--- a/tops.c
++++ b/tops.c
+@@ -671,7 +671,7 @@ static void rx_core(u32 c, u32 *wl)
+ 				ordered = order;
+ 			}
+ 			for (n = 0; n < 16; n++) {
+-				u32 d, w1, w2, w3, w4 = 0, w7, len, least, dest, dir, e, byp, own, look, t7 = 0;
++				u32 d, w1, w2, w3, w4 = 0, w7, len, least, dest, dir, e, byp, own, look, t7 = 0, never = 0;
+ 				struct frame f;
+ 				struct meta m;
+ 
+@@ -702,18 +702,18 @@ static void rx_core(u32 c, u32 *wl)
+ 				if (w7 & D_DDONE) {
+ 					if (miss)
+ 						miss--;
+-				} else if (miss < TORN_OFF) {
+-					u32 never = rx_words_late(d);
+-
+-					torn[never]++;
+-					if (never)
+-						miss++;
+-					else if (miss)
+-						miss--;
+-					w7 = rdp(d + 28);
++				} else {
++					t7 = ccount();		/* TORN_LATE counts from here, with the wait below in it */
++					if (miss < TORN_OFF) {
++						never = rx_words_late(d);
++						torn[never]++;
++						if (never)
++							miss++;
++						else if (miss)
++							miss--;
++						w7 = rdp(d + 28);
++					}
+ 				}
+-				if (!(w7 & D_DDONE))
+-					t7 = ccount();
+ 				len = D_GETLEN(w1);
+ 				w2 = rdp(d + 8);
+ 				w3 = rdp(d + 12);
+@@ -764,6 +764,14 @@ static void rx_core(u32 c, u32 *wl)
+ 					if (!(w7 & D_DDONE)) {
+ 						while (ccount() - t7 < TORN_LATE)
+ 							;
++						w7 = rdp(d + 28);
++						memw();
++						if (w7 & D_DDONE) {	/* it came after all: late, but no miss */
++							torn[1] -= never;
++							torn[0] += never;
++							if (miss)
++								miss--;
++						}
+ 						if (dest != wan || own || look)
+ 							w4 = rdp(d + 16);
+ 					}

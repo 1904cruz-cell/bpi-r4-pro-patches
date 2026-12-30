@@ -1,0 +1,421 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 22:59:40 +0000
+Subject: [PATCH 28/42] Share the last A-MPDU of a station's limit with its
+ neighbours
+
+The limit of a station is at least three times what comes back at once:
+one A-MPDU in the air, one that the chip has prepared, and one for the
+time until the scheduler has heard of what came back and has sent more.
+A frame behind them waits for three turns of its station. With five
+stations in a full channel, which take the radio in turns of up to
+5.5 ms, that is 85 ms in a model, although the target is 16 ms.
+
+The third A-MPDU is needed by a station that is sent to all the time.
+One that shares the radio is not: the other stations' turns are the time
+in which the scheduler sends more. mac80211 does something alike for
+frames through the CPU: a station may have 12 ms of estimated airtime
+queued in an access category, and 5 ms once all stations together have
+24 ms.
+
+So with bit 19 of the target the last of the A-MPDUs is what the station
+got back in 8 ms at its rate of the last one to two seconds, which is a
+whole one for a station that is alone. The limit stays at one and a half
+A-MPDUs or more.
+
+Below a quarter of the limit the chip is taken to have run out of
+frames, and the limit goes up. With so low a limit an A-MPDU that comes
+back leaves less than that every time. So with bit 19 it is a quarter of
+what the limit has beyond one A-MPDU, as large as they were before, and
+only if it was this limit that held the station: after a try has doubled
+it, little is left of the old one in any case.
+
+In the model five stations wait 63 ms with this and 41 ms with two
+A-MPDUs (bits 18:16), instead of 85 ms. What that costs depends on when
+the chip settles what goes into an A-MPDU, which is not known for the
+MT7996. If that is when the one before it to the same station begins or
+ends, the stations together keep 100 % (three) and 98 % (two) of what
+they get without a limit. If it is a turn earlier, they keep 98 % and
+95 to 98 %, and the slowest station 95 % and 92 %. A replay of what came
+back on a router, which counts what an A-MPDU lacks as airtime that is
+lost, has 93 to 99 % and 69 to 73 % there. Off by default.
+
+Signed-off-by: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+---
+ README.md   |   2 +-
+ sta.c       |  57 +++++++++++++++++---
+ sta.h       |  11 +++-
+ test/test.c | 146 ++++++++++++++++++++++++++++++++++++++++++++++++++++
+ tops.c      |   2 +-
+ 5 files changed, 208 insertions(+), 10 deletions(-)
+
+diff --git a/README.md b/README.md
+index a04d7b1..2b789ac 100644
+--- a/README.md
++++ b/README.md
+@@ -153,7 +153,7 @@ mtk-npu sends these to the management core. The reply is 0x300 + cmd.
+ | 0x1c | DRAM chunk: page aligned address below 4 GiB \| index 0 or 1, address 0 removes it |
+ | 0x1d | frames for info ports shorter than this (bytes) get a dropped frame in front when they need one, also while running; 0 = never (default 1024) |
+ | 0x27 | page aligned address below 4 GiB of the page with what the Wi-Fi chip is done with, 0 removes it (reply 0x10 while running, 0x11 for a bad address) |
+-| 0x28 | us that downloads to one Wi-Fi station may wait in the chip, also while running; 0 = only count (default). Bits 18:16: at least so many A-MPDUs, 0 = 3 (reply 0x12 above 50000, 0x13 without the page) |
++| 0x28 | us that downloads to one Wi-Fi station may wait in the chip, also while running; 0 = only count (default). Bits 18:16: at least so many A-MPDUs, 0 = 3. Bit 19: the last of them by the station's share of the radio (reply 0x12 above 50000, 0x13 without the page) |
+ | 0x20 | start: TDMA set-up, a few frames of its own to find the ring that is next (reply 0x400 if one is lost), cores run, then TOPS LIVE to the host |
+ | 0x21 | stop: drain port 10, send what is queued, TDMA off (reply 0x4000: a core was not done in time, frames were dropped) |
+ | 0x22 | statistics into the management core's DTCM (words 0-127, listed in tops.c) |
+diff --git a/sta.c b/sta.c
+index 8f0dc2a..fd764c0 100644
+--- a/sta.c
++++ b/sta.c
+@@ -6,6 +6,7 @@ void sta_target(struct stas *l, u32 target)
+ {
+ 	l->target = (target & 0xffff) > STA_TARGET_MAX ? STA_TARGET_MAX : target & 0xffff;
+ 	l->bursts = target >> 16 & 7 ? target >> 16 & 7 : STA_BURSTS;
++	l->share = !!(target & STA_SHARE);
+ }
+ 
+ void sta_init(struct stas *l, u32 mhz, u32 target, u32 now)
+@@ -59,6 +60,7 @@ u32 sta_get(struct stas *l, u32 wcid, u32 port)
+ 	s->bad = s->off = 0;
+ 	s->cnt = s->peak[0] = s->peak[1] = 0;
+ 	s->last = s->burst[0] = s->burst[1] = 0;
++	s->sum[0] = s->sum[1] = 0;
+ 	s->wait = 1;		/* no try while the first frames of a download come back */
+ 	s->gap = 0;
+ 	if (wcid >= l->top)
+@@ -98,12 +100,32 @@ void sta_sent(struct stas *l, u32 k, u32 now)
+ }
+ 
+ /*
+- * what the chip sends in the target time, at the highest rate of the last 1 to 2 s, but not less than l->bursts times
+- * what comes back at once, and twice that during a try (sta_try())
++ * The A-MPDUs that the chip must have of a station: l->bursts times what comes back at once. With l->share the last of
++ * them is what came back in STA_REFILL, over the last 1 to 2 s: less than one when other stations had the radio for most
++ * of that time, as these give the scheduler the time to send more. Never less than one and a half.
++ */
++static u32 sta_floor(const struct stas *l, const struct sta *s, u32 burst)
++{
++	u32 sum = s->sum[0] > s->sum[1] ? s->sum[0] : s->sum[1], more;
++
++	if (!l->share)
++		return l->bursts * burst;
++	if (sum > 0x7ffff)
++		sum = 0x7ffff;		/* sum * STA_REFILL in 32 bits */
++	more = sum * STA_REFILL / 1000000;
++	if (more > burst)
++		more = burst;
++	more += (l->bursts - 1) * burst;
++	return more > burst + burst / 2 ? more : burst + burst / 2;
++}
++
++/*
++ * what the chip sends in the target time, at the highest rate of the last 1 to 2 s, but not less than sta_floor() of
++ * what comes back at once, and of twice that during a try (sta_try())
+  */
+ static void sta_limit(struct stas *l, struct sta *s)
+ {
+-	u32 peak = s->peak[0] > s->peak[1] ? s->peak[0] : s->peak[1], burst;
++	u32 peak = s->peak[0] > s->peak[1] ? s->peak[0] : s->peak[1], burst, floor;
+ 
+ 	if (s->cnt > peak)
+ 		peak = s->cnt;
+@@ -117,8 +139,9 @@ static void sta_limit(struct stas *l, struct sta *s)
+ 	if (peak > 0xffff)
+ 		peak = 0xffff;
+ 	s->lim = peak * l->target / STA_WINDOW;
+-	if (s->lim < l->bursts * burst)
+-		s->lim = l->bursts * burst;
++	floor = sta_floor(l, s, burst);
++	if (s->lim < floor)
++		s->lim = floor;
+ 	if (s->lim < STA_LIM_MIN)
+ 		s->lim = STA_LIM_MIN;
+ 	if (s->lim > STA_LIM_MAX)
+@@ -209,6 +232,8 @@ static void sta_window(struct stas *l)
+ 			s->peak[0] = 0;
+ 			s->burst[1] = s->burst[0];
+ 			s->burst[0] = 0;
++			s->sum[1] = s->sum[0];
++			s->sum[0] = 0;
+ 			if (s->off)
+ 				s->off--;
+ 			s->bad = s->fixed > s->in / 16 + STA_LIM_MIN ? s->bad + 1 : 0;
+@@ -230,6 +255,22 @@ static void sta_window(struct stas *l)
+ 	}
+ }
+ 
++/*
++ * @n frames came back to a station that is held, and less than a quarter of the limit is left: the chip may have had
++ * none before we heard of it. With l->share the limit may be little more than one A-MPDU, and one that comes back
++ * leaves less than that every time. So there it is a quarter of what the limit has beyond one A-MPDU, @burst, as it
++ * was before these frames. And it is this limit that must have held the station: after a higher one for a try, or for a
++ * larger A-MPDU, there is little left in any case.
++ */
++static u32 sta_starved(const struct stas *l, const struct sta *s, u32 n, u32 burst)
++{
++	if (!l->share)
++		return s->est < s->lim / 4;
++	if (s->est + n <= s->lim - s->lim / 8)
++		return 0;
++	return s->lim > burst && s->est < (s->lim - burst) / 4;
++}
++
+ /* t_held is not to be older than it has to be for STA_BLIND to be over */
+ static void sta_held(struct stas *l, u32 now)
+ {
+@@ -295,10 +336,11 @@ void sta_look(struct stas *l, const u32 *page, u32 now)
+ 
+ 	for (k = 1; k < STA_N; k++) {
+ 		struct sta *s = &l->s[k];
+-		u32 n;
++		u32 n, burst;
+ 
+ 		if (!s->used)
+ 			continue;
++		burst = s->burst[0] > s->burst[1] ? s->burst[0] : s->burst[1];
+ 		n = page[STA_PAGE_CNT + s->wcid] - s->done;
+ 		s->done += n;
+ 		if (s->fresh || n > 0xffff) {
+@@ -311,6 +353,7 @@ void sta_look(struct stas *l, const u32 *page, u32 now)
+ 		if (n) {
+ 			s->est = n < s->est ? s->est - n : 0;
+ 			s->cnt += n;
++			s->sum[0] += n;
+ 			s->t_out = now;
+ 			s->back += n;
+ 			if (s->probe && s->back > s->sent)
+@@ -325,7 +368,7 @@ void sta_look(struct stas *l, const u32 *page, u32 now)
+ 			if (!s->lim) {
+ 				l->hold &= ~(1u << k);
+ 			} else if (!s->probe && s->est <= s->lim - s->lim / 8) {
+-				if (n && l->target && s->est < s->lim / 4 && s->lim < STA_LIM_MAX) {
++				if (n && l->target && sta_starved(l, s, n, burst) && s->lim < STA_LIM_MAX) {
+ 					/* the chip may have run out of frames before we heard of it */
+ 					s->peak[0] = 2 * (s->lim * STA_WINDOW / l->target);
+ 					sta_limit(l, s);
+diff --git a/sta.h b/sta.h
+index 92c6efe..79fa3fa 100644
+--- a/sta.h
++++ b/sta.h
+@@ -16,6 +16,11 @@
+  *   frames come back then, and the limit goes down with them. So it is at least STA_BURSTS times what comes back at once.
+  *   With as many A-MPDUs prepared in the chip, each is that part of the limit, whatever the limit is, and a low one would
+  *   stay. So there is a try with twice as many for 80 ms now and then, and the limit follows if more comes back at once.
++ * - The last of these A-MPDUs is there for the time until the scheduler has heard of what came back and has sent more.
++ *   A station that shares the radio with others is not sent to for most of that time, and each of its A-MPDUs waits for
++ *   one of every other station: with five stations three A-MPDUs are 90 ms and more. So with bit 19 of the target this
++ *   last one is only what the station got in STA_REFILL at its rate of the last 1 to 2 s, which is a whole one for a
++ *   station that is alone.
+  * - The limit comes from what came back in the last 1 to 2 s. Nothing for so long: no limit. So a kernel that does not
+  *   see the events, or a station that sleeps, ends up without a limit and never without frames.
+  * - When this has to correct much of what it counted, for two seconds, then frames and events do not match (more than
+@@ -52,6 +57,8 @@
+ #define STA_LIM_MIN	64u		/* one A-MPDU of a slow station */
+ #define STA_LIM_MAX	2048u
+ #define STA_BURSTS	3u		/* A-MPDUs: one in the air, one that the chip has prepared, and one more */
++#define STA_REFILL	8000u		/* an A-MPDU is up to 5.5 ms long; then the event comes, and the scheduler looks */
++#define STA_SHARE	(1u << 19)	/* in the target: the last A-MPDU by the station's share of the radio */
+ #define STA_TRY		4u		/* so many windows at the start of a second have twice the A-MPDUs, */
+ #define STA_TRY_GAP	7u		/* after up to so many seconds without */
+ #define STA_PROBE	32u
+@@ -72,6 +79,7 @@ struct sta {
+ 	u32 peak[2];	/* the most in a window: in this second, in the last one */
+ 	u32 last;	/* frames that came back at the last look */
+ 	u32 burst[2];	/* the most at once, as peak */
++	u32 sum[2];	/* all that came back: in this second, in the last one */
+ 	u32 t_out;	/* when something came back last, or the station was held */
+ 	u32 sent, back;	/* since the first probe */
+ 	u32 in, fixed;	/* in this second: frames to it, and frames taken off est because they were not there */
+@@ -97,6 +105,7 @@ struct stas {
+ 	u32 mhz;	/* cycles in a us */
+ 	u32 target;	/* us, 0: only count */
+ 	u32 bursts;	/* and at least so many times what comes back at once */
++	u32 share;	/* the last of them by the station's share of the radio (STA_SHARE) */
+ 	u32 blind;	/* no page for STA_BLIND */
+ 	u32 hold;	/* the stations that have enough */
+ 	u32 t_look, t_window, windows;
+@@ -114,7 +123,7 @@ struct stas {
+ 	struct sta s[STA_N];
+ };
+ 
+-/* @target: us, up to STA_TARGET_MAX, 0: only count; bits 18:16: l->bursts, 0: STA_BURSTS */
++/* @target: us, up to STA_TARGET_MAX, 0: only count; bits 18:16: l->bursts, 0: STA_BURSTS; bit 19: STA_SHARE */
+ void sta_init(struct stas *l, u32 mhz, u32 target, u32 now);
+ void sta_target(struct stas *l, u32 target);	/* may change at any time */
+ /* the station with this wcid at this port, 0 if it cannot have a limit */
+diff --git a/test/test.c b/test/test.c
+index f5c652a..9029f34 100644
+--- a/test/test.c
++++ b/test/test.c
+@@ -1336,6 +1336,149 @@ static void t_sta_target(void)
+ 		}
+ }
+ 
++/*
++ * STA_SHARE: a station that has the radio one time in five needs less than three A-MPDUs in the chip, as the others give
++ * the scheduler the time to send more. One that is alone gets what it got before. An A-MPDU has 87 frames here and takes
++ * @turn ms. @load: frames in a ms that the scheduler has for the station.
++ */
++static void t_sta_share_one(u32 target, u32 turn, u32 load, u32 lo, u32 hi, int starve)
++{
++	u32 i, k = 0, n, chip = 0, low = 87, least = ~0u, most = 0, credit = 0;
++
++	sim_init(target, 0);
++	for (i = 0; i < 20 * 1000; i++) {	/* 10 s */
++		sta_look(&SL, page, sim_now += SIM_LOOK * MHZ);
++		k = sta_get(&SL, 1, 0);
++		credit += load;
++		for (; credit >= 2 && !(SL.hold >> k & 1); credit -= 2) {
++			sta_sent(&SL, k, sim_now);
++			chip++;
++		}
++		if (credit > 2 * 87)
++			credit = 2 * 87;
++		if (i % (2 * turn) == 2 * turn - 1) {
++			n = chip < 87 ? chip : 87;
++			if (i >= 10 * 1000 && n < low)
++				low = n;
++			chip -= n;
++			page[STA_PAGE_CNT + 1] += n;
++			page[STA_EVENTS]++;
++		}
++		page[STA_USED] = chip;
++		/* not in a try, and not in the window after it */
++		if (i >= 10 * 1000 && SL.windows % STA_WINDOWS > STA_TRY) {
++			if (SL.s[k].lim < least)
++				least = SL.s[k].lim;
++			if (SL.s[k].lim > most)
++				most = SL.s[k].lim;
++		}
++	}
++	printf("  target %#x, the radio every %2u ms, %2u frames/ms: limit %u to %u, at least %u at once, starved %u\n",
++	       target, turn, load, least, most, low, SL.st.starved);
++	CHECK(least >= lo && most <= hi, "target %#x turn %u: limit %u to %u, not %u to %u", target, turn, least, most, lo,
++	      hi);
++	CHECK(starve || low == 87, "target %#x turn %u: only %u frames at once", target, turn, low);
++	CHECK(!starve == !SL.st.starved, "target %#x turn %u: starved %u times", target, turn, SL.st.starved);
++}
++
++static void t_sta_share(void)
++{
++	/* alone: three A-MPDUs or 16 ms, with and without */
++	t_sta_share_one(16000, 6, 80, 261, 280, 0);
++	t_sta_share_one(16000 | STA_SHARE, 6, 80, 261, 280, 0);
++	/* alone with a low target, so that the A-MPDUs count: all three, or both. Also at twice the rate */
++	t_sta_share_one(4000 | STA_SHARE, 6, 80, 261, 261, 0);
++	t_sta_share_one(4000 | 2 << 16 | STA_SHARE, 6, 80, 174, 174, 0);
++	t_sta_share_one(4000 | STA_SHARE, 3, 80, 261, 261, 0);
++	/* one of five: three, then two and a quarter, then one and a half */
++	t_sta_share_one(16000, 30, 80, 261, 261, 0);
++	t_sta_share_one(16000 | STA_SHARE, 30, 80, 2 * 87 + 22, 2 * 87 + 24, 0);
++	t_sta_share_one(16000 | 2 << 16 | STA_SHARE, 30, 80, 87 + 43, 87 + 44, 0);
++	/* little more offered than the radio takes: an A-MPDU that comes back leaves few frames, and that is no reason
++	 * for a higher limit */
++	t_sta_share_one(16000 | 2 << 16 | STA_SHARE, 30, 3, 87 + 43, 87 + 44, 0);
++	t_sta_share_one(16000 | 2 << 16, 30, 3, 2 * 87, 2 * 87, 0);
++	/* one A-MPDU: without STA_SHARE each that comes back leaves less than a quarter, as it always did */
++	t_sta_share_one(16000 | 1 << 16, 30, 80, 87, 4 * 87, 1);
++	t_sta_share_one(16000 | 1 << 16 | STA_SHARE, 30, 80, 87 + 43, 87 + 44, 0);
++}
++
++/*
++ * STA_SHARE, one of five, one and a half A-MPDUs. A try has just doubled the limit, and an A-MPDU that is a little
++ * larger than the ones before comes back: what is left is little for the new limit, but that was not what held the
++ * station. Later all that the chip has comes back at once: then the limit was too low.
++ */
++static void t_sta_share_starved(void)
++{
++	u32 i, k = 0, n, chip = 0, w = 0, tries = 0, most = 0, all = 0;
++
++	sim_init(16000 | 2 << 16 | STA_SHARE, 0);
++	for (i = 0; i < 20 * 1000; i++) {	/* 10 s */
++		sta_look(&SL, page, sim_now += SIM_LOOK * MHZ);
++		k = sta_get(&SL, 1, 0);
++		for (n = 0; n < 40 && !(SL.hold >> k & 1); n++) {
++			sta_sent(&SL, k, sim_now);
++			chip++;
++		}
++		n = 0;
++		if (i % 60 == 59)
++			n = 87;
++		if (i >= 10 * 1000 && SL.windows != w && SL.s[k].lim >= 3 * 87 && chip >= 88) {
++			n = 88;		/* the first look after the limit went up */
++			tries++;
++		}
++		if (i == 19 * 1000) {
++			n = chip;
++			all = SL.st.starved;
++		}
++		w = SL.windows;
++		chip -= n;
++		page[STA_PAGE_CNT + 1] += n;
++		page[STA_EVENTS] += !!n;
++		page[STA_USED] = chip;
++		if (i >= 10 * 1000 && i < 19 * 1000 && SL.s[k].lim > most)
++			most = SL.s[k].lim;
++	}
++	printf("  %u tries with a larger A-MPDU: limit up to %u, starved %u; then all at once: starved %u\n", tries, most,
++	       all, SL.st.starved);
++	CHECK(tries, "no try");
++	CHECK(!all && most <= 3 * 88 + 2, "after a try: starved %u, limit %u", all, most);
++	CHECK(SL.st.starved == all + 1, "all came back: starved %u", SL.st.starved - all);
++}
++
++/*
++ * STA_SHARE and more frames in a second than any radio sends: the share of the radio is all of it, and three times what
++ * comes back at once is the limit, as without. No sum of a second may wrap on the way.
++ */
++static void t_sta_share_much(void)
++{
++	u32 i, k, n, chip = 0, least = ~0u, most = 0;
++
++	sim_init(1000 | STA_SHARE, 0);
++	for (i = 0; i < 20 * 1000; i++) {	/* 10 s, 600000 frames in each */
++		sta_look(&SL, page, sim_now += SIM_LOOK * MHZ);
++		k = sta_get(&SL, 1, 0);
++		for (n = 0; n < 300 && !(SL.hold >> k & 1); n++) {
++			sta_sent(&SL, k, sim_now);
++			chip++;
++		}
++		n = chip < 300 ? chip : 300;
++		chip -= n;
++		page[STA_PAGE_CNT + 1] += n;
++		page[STA_EVENTS] += !!n;
++		page[STA_USED] = chip;
++		if (i >= 10 * 1000 && SL.windows % STA_WINDOWS > STA_TRY) {
++			if (SL.s[k].lim < least)
++				least = SL.s[k].lim;
++			if (SL.s[k].lim > most)
++				most = SL.s[k].lim;
++		}
++	}
++	printf("  300 frames in every look: limit %u to %u, starved %u\n", least, most, SL.st.starved);
++	CHECK(least == 1800 && most == 1800, "300 frames in every look: limit %u to %u", least, most);
++	CHECK(!SL.st.starved, "300 frames in every look: starved %u times", SL.st.starved);
++}
++
+ /*
+  * Stations that take turns, and a chip that has some A-MPDUs ready before they are sent. The limit must not make them
+  * smaller: fewer frames would come back, and the limit would follow them down
+@@ -1758,6 +1901,9 @@ int main(void)
+ 		t_pacer(10000000, 7000);
+ 	}
+ 	t_sta_target();
++	t_sta_share();
++	t_sta_share_starved();
++	t_sta_share_much();
+ 	t_sta_turns();
+ 	t_sta_grows();
+ 	t_sta_each();
+diff --git a/tops.c b/tops.c
+index 204fd40..83a5391 100644
+--- a/tops.c
++++ b/tops.c
+@@ -2344,7 +2344,7 @@ static u32 command(u32 cmd, u32 arg)
+ 		CFG->done = arg;
+ 		return 0;
+ 	case 0x28:
+-		if ((arg & 0xffff) > STA_TARGET_MAX || arg >> 19)
++		if ((arg & 0xffff) > STA_TARGET_MAX || arg >> 20)
+ 			return 0x12;
+ 		CFG->sta_us = arg;
+ 		return CFG->done ? 0 : 0x13;

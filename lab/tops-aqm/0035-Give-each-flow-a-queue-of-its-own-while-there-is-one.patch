@@ -1,0 +1,346 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 23:26:58 +0000
+Subject: [PATCH 35/42] Give each flow a queue of its own while there is one
+
+A flow has the queue at its hash, one of 256. Two flows with the same
+hash share it, and then the small one gets the latency and the drops of
+the large one. This is what fq_codel does with its 1024 queues, but here
+there is no room for so many: 36 bytes per queue in a DTCM of 32 KiB.
+
+During a 100 Mbit/s UDP upload on a limit of 50 Mbit/s one of six bursts
+of 2000 packets came with 354 ms instead of 17 ms, and half of it was
+lost. The other traffic had no such delay at that time. The numbers are
+those of the queue of that upload, and a burst gets there only with the
+same hash. With four busy flows this happens to 1.6 % of the others, with
+64 to 22 %.
+
+CAKE looks for a free queue in the set of 8 that the hash falls into. Do
+the same, but with the 32 places from the hash on. All of a flow's frames
+still go to one place, also when the table is full (aqm_place()). Up to
+128 busy flows a queue is now shared in less than 0.001 % of the cases,
+with 240 in 11 % instead of 61 %.
+
+The scheduler does this. The RX cores are the bottleneck, and they hand
+over a signature for the ACK filter already. It was (n >> 16) ^ n, which
+gives the same for all flows between two addresses whose source port is
+their destination port. It is n >> 16 now, one instruction less. The tag
+of a place has its upper 11 bits and the lower five of the hash. Hashes
+less than 32 apart differ there, so two flows are only taken for one if
+their hash is the same, and then no frame can overtake another.
+
+Up to 128 busy flows a frame takes 12 to 31 instructions more in the
+scheduler, 2 to 5 %, or even fewer than before. With 1500 frames waiting
+it takes 830 instead of 685 with 400 flows and 920 instead of 694 with
+1000. The state grows by 648 bytes.
+
+Words 19 and 20 of the scheduler's counters are how often a flow had to
+move because frames of another one waited at its hash, and how many
+frames went behind others in a shared queue. An empty flow stays on its
+list until its turn, so a place can be in use without a frame. Such cases
+do not count, as they cost nobody anything.
+
+Five-core model on a PC, all flows on two hashes, a Wi-Fi port with 40
+Mbit/s of air rate that is offered 200: the downloads to the LAN and to
+the other Wi-Fi port get 100 % through instead of 34 to 46 %, as if they
+had other hashes.
+
+Signed-off-by: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+---
+ README.md | 18 +++++++++++------
+ aqm.c     | 59 +++++++++++++++++++++++++++++++++++++++++++++++++++++--
+ aqm.h     | 25 +++++++++++++++++++++++
+ parse.h   |  4 ++--
+ tops.c    | 18 ++++++++++++-----
+ 5 files changed, 109 insertions(+), 15 deletions(-)
+
+diff --git a/README.md b/README.md
+index 456f251..fd927f1 100644
+--- a/README.md
++++ b/README.md
+@@ -100,12 +100,18 @@ address. IPv4 uploads already carry the WAN address after NAT, which is why for
+ that the kernel writes into the PPE entry (BPI-Router-Linux #74).
+ 
+ The schedulers keep all their state in their own DTCM. Hosts are served round robin with a quantum of 1514 bytes,
+-and inside a host its flows use fq_codel's new and old lists. Above three quarters of the cap a flow that holds at
+-least its share of the queue gets its head marked CE, if it is ECN capable. This is needed because under bursts from
+-the LAN the buffer fills and drains every few ms. CoDel's interval of standing queue never passes in that case, and
+-before this mark the overflow drop was the only signal. In one 30 s upload with 8 CUBIC flows there were 5143
+-overflow drops and no CE mark. Marking rewrites the IP header: TOS and checksum by RFC 1624 for IPv4, the traffic
+-class for IPv6.
++and inside a host its flows use fq_codel's new and old lists.
++
++There are 256 flow queues. A flow gets the one at its hash, or the first free one of the 31 behind it if that is in
++use, so two flows only share a queue while 32 in a row are in use. Words 19 and 20 of a scheduler's counters are how
++often a flow got another queue because frames waited in the one at its hash, and how many frames went behind others
++in a shared one.
++
++Above three quarters of the cap a flow that holds at least its share of the queue gets its head marked CE, if it is
++ECN capable. This is needed because under bursts from the LAN the buffer fills and drains every few ms. CoDel's
++interval of standing queue never passes in that case, and before this mark the overflow drop was the only signal. In
++one 30 s upload with 8 CUBIC flows there were 5143 overflow drops and no CE mark. Marking rewrites the IP header: TOS
++and checksum by RFC 1624 for IPv4, the traffic class for IPv6.
+ 
+ Some ISPs clear the ECN field of outgoing packets. On such a line no upload mark reaches the receiver. The sender
+ therefore never slows down on one, which leaves the upload queue at the cap. I measured this on an R4 Pro whose ISP
+diff --git a/aqm.c b/aqm.c
+index 4600a57..1ac440d 100644
+--- a/aqm.c
++++ b/aqm.c
+@@ -69,6 +69,12 @@ void aqm_init(struct aqm *q, const struct aqm_cfg *c, u32 ackf, void (*drop)(voi
+ 		f->sta = 0;
+ 		f->ovl = NONE;
+ 	}
++	for (i = 0; i < AQM_NFLOW + AQM_WAYS - 1; i++)
++		q->tag[i] = i % AQM_WAYS;
++	for (i = 0; i < AQM_NFLOW / 32; i++) {
++		q->guests[i] = 0;
++		q->idle[i] = ~0u;
++	}
+ 	for (i = 0; i < AQM_NHOST; i++) {
+ 		struct aqm_host *h = &q->host[i];
+ 
+@@ -93,6 +99,7 @@ void aqm_init(struct aqm *q, const struct aqm_cfg *c, u32 ackf, void (*drop)(voi
+ 	q->st.backlog = q->st.max_backlog = 0;
+ 	q->st.sojourn_max = q->st.sojourn_sum = 0;
+ 	q->st.mark_over = 0;
++	q->st.moved = q->st.shared = 0;
+ 	q->nflows = 0;
+ 	q->fat = NONE;
+ 	q->fat_max = 0;
+@@ -251,6 +258,50 @@ void aqm_hold(struct aqm *q, u32 stas)
+ 	}
+ }
+ 
++/* --- the place of a flow ----------------------------------------------------------------------------------------- */
++
++/*
++ * With one fixed place per hash, a small flow has the queue of a large one with a probability of 1/256 for each of
++ * these, and then its latency and its drops. CAKE looks for a free place in the set of 8 that the hash falls into. Here
++ * the places from the hash on are the set, so that a crowd in one set can use the room in the next.
++ *
++ * A place is free when its flow is on no list: then no frame of it waits, and it may go. When it comes back it gets a
++ * place as a new one. So frames cannot overtake others of their flow, with one exception to care for: a flow that
++ * found no free place shares the one at its hash and has no tag there. It must stay as long as its frames may wait
++ * there, also when another place is free by now. guests says so, for all flows with this hash that have no place.
++ *
++ * aqm_dequeue() takes an empty flow off its list only when its turn comes, so on an idle line many places are in use
++ * without a frame. The counters leave these out: nobody waits for anybody there.
++ */
++u32 aqm_place(struct aqm *q, u32 hash, u32 tag)
++{
++	u32 w = hash / 32, b = hash % 32, k, idle;
++
++	for (k = hash + 1; k < hash + AQM_WAYS; k++)
++		if (q->tag[k] == tag)
++			return k % AQM_NFLOW;
++	/* bit k: nothing waits at hash + k */
++	idle = q->idle[w] >> b;
++	if (b)
++		idle |= q->idle[(w + 1) % (AQM_NFLOW / 32)] << (32 - b);
++	idle &= ~0u >> (32 - AQM_WAYS);
++	if (!idle || q->guests[w] >> b & 1) {
++		q->guests[w] |= 1u << b;
++		if (q->flow[hash].qlen)
++			q->st.shared++;
++		return hash;
++	}
++	k = __builtin_ctz(idle);
++	if (k && q->flow[hash].qlen)
++		q->st.moved++;
++	hash = (hash + k) % AQM_NFLOW;
++	q->tag[hash] = tag;
++	if (hash < AQM_WAYS - 1)
++		q->tag[AQM_NFLOW + hash] = tag;
++	q->flow[hash].count = q->flow[hash].lastcount = 0;	/* CoDel starts anew with another flow */
++	return hash;
++}
++
+ /* --- enqueue ---------------------------------------------------------------------------------------------------- */
+ 
+ /* a flow has grown: it is the one to drop from if it is longer now than the one overflow() keeps */
+@@ -404,6 +455,7 @@ void aqm_enqueue(struct aqm *q, u32 id, struct aqm_pkt *p, u32 fi, u32 hi, u32 n
+ 	note_fat(q, fi % AQM_NFLOW);
+ 
+ 	if (!f->list) {
++		q->idle[fi % AQM_NFLOW / 32] &= ~(1u << fi % 32);
+ 		f->host = hi;
+ 		f->deficit = q->cfg->quantum;
+ 		flow_start(q, fi % AQM_NFLOW, 1);
+@@ -586,10 +638,13 @@ u32 aqm_dequeue(struct aqm *q, u32 now)
+ 		id = codel_dequeue(q, f, now);
+ 		if (id == NONE) {
+ 			flow_pop_head(q, h, list);
+-			if (list == 1 && h->old_head != NONE)
++			if (list == 1 && h->old_head != NONE) {
+ 				flow_append(q, h, fi, 2);	/* fq_codel: an emptied new flow goes to the old list once */
+-			else
++			} else {
+ 				f->list = 0;
++				q->guests[fi / 32] &= ~(1u << fi % 32);
++				q->idle[fi / 32] |= 1u << fi % 32;
++			}
+ 			continue;
+ 		}
+ 		f->deficit -= q->cur.len;
+diff --git a/aqm.h b/aqm.h
+index 75a1b85..84e13c7 100644
+--- a/aqm.h
++++ b/aqm.h
+@@ -14,6 +14,7 @@ typedef unsigned char u8;
+ 
+ #define AQM_NPKT	704	/* packet ids 0..703 (682 buffers used) */
+ #define AQM_NFLOW	256
++#define AQM_WAYS	32	/* places where a flow may lie, from its hash on: aqm_place() */
+ #define AQM_NHOST	64
+ #define AQM_NONE	0xffffu
+ #define AQM_CTAB	64	/* control law table: interval / sqrt(count), count 1..63 */
+@@ -106,15 +107,23 @@ struct aqm_stats {
+ 	u32 sojourn_max;	/* cycles, since the last read */
+ 	u32 sojourn_sum;	/* cycles >> 8, since the last read */
+ 	u32 mark_over;		/* overload signals above three quarters of the cap: CE marks, or drops (F_OVLD_DROP) */
++	u32 moved;		/* aqm_place(): a flow got another place than its hash, because frames waited there */
++	u32 shared;		/* and frames that had to go behind others there, because no place was free */
+ };
+ 
+ typedef char aqm_pkt_is_16_bytes[sizeof(struct aqm_pkt) == 16 ? 1 : -1];
++/* the masks in aqm_flow() and aqm_place() */
++typedef char aqm_ways_fit[AQM_WAYS <= 32 && !(AQM_WAYS & (AQM_WAYS - 1)) && !(AQM_NFLOW % 32) ? 1 : -1];
+ struct aqm {
+ 	struct aqm_pkt pkt[AQM_NPKT];	/* the records, unless aqm_pool() put them elsewhere */
+ 	unsigned char *pbase;		/* record of packet id at pbase + (id << pshift) */
+ 	u32 pshift, npkt;
+ 	struct aqm_pkt cur;		/* copy of the record of the frame aqm_dequeue() returned last */
+ 	struct aqm_flow flow[AQM_NFLOW];
++	/* of the flow that has this place, or had it last: aqm_flow(). The first ones again at the end, for aqm_place() */
++	u16 tag[AQM_NFLOW + AQM_WAYS - 1];
++	u32 guests[AQM_NFLOW / 32];	/* one bit per place: other flows share it until it is empty */
++	u32 idle[AQM_NFLOW / 32];	/* one bit per place: its flow is on no list, so another may have it */
+ 	struct aqm_host host[AQM_NHOST];
+ 	u16 hhead, htail;
+ 	u16 kept, kept_tail;	/* flows taken off their host, because their station is held */
+@@ -159,6 +168,22 @@ static inline u32 aqm_room(u32 pool, u32 queued, u32 others)
+ void aqm_cfg_law(struct aqm_cfg *c);
+ void aqm_init(struct aqm *q, const struct aqm_cfg *c, u32 ackf, void (*drop)(void *, u32, u32), void *ctx);
+ void aqm_pool(struct aqm *q, void *base, u32 shift, u32 n);
++/* aqm_flow() when the flow does not lie at its hash */
++u32 aqm_place(struct aqm *q, u32 hash, u32 tag);
++/*
++ * the place of the flow with this hash and signature (both from parse.h), for aqm_station() and aqm_enqueue() of its
++ * next frame. No other flow has it as long as frames of this one wait, unless AQM_WAYS places in a row are in use.
++ *
++ * The tag of a place holds the upper bits of the signature and the lower ones of the hash. No two hashes that differ by
++ * less than AQM_WAYS have these in common, so two flows are only taken for one if their hash is the same, too, and then
++ * all their frames go the same way.
++ */
++static inline u32 aqm_flow(struct aqm *q, u32 hash, u32 sig)
++{
++	hash %= AQM_NFLOW;
++	sig = (sig & (0x10000 - AQM_WAYS)) | hash % AQM_WAYS;
++	return q->tag[hash] == sig ? hash : aqm_place(q, hash, sig);
++}
+ /* the caller fills p->len, .flags, .ack (with PF_PACK), .sig and .tx; the rest of *p is overwritten */
+ void aqm_enqueue(struct aqm *q, u32 id, struct aqm_pkt *p, u32 flow, u32 host, u32 now);
+ /* moves the CoDel clock on; every aqm_dequeue() does, and the caller at least every 5 s while the queue is empty */
+diff --git a/parse.h b/parse.h
+index 620313b..b4b3a96 100644
+--- a/parse.h
++++ b/parse.h
+@@ -119,7 +119,7 @@ static inline __attribute__((always_inline)) void classify_l3(struct frame *f, u
+ 	}
+ 	n = mix(sa ^ mix(da ^ proto) ^ ((sport << 16) | dport));
+ 	m->flow = n % AQM_NFLOW;
+-	m->sig = (n >> 16) ^ n;
++	m->sig = n >> 16;
+ 	if (proto != 6 && proto != 17)
+ 		return;
+ 	if (proto == 6 && l4 + 20 <= 4 * PW && l4 + 20 <= f->len) {
+@@ -182,7 +182,7 @@ static inline __attribute__((always_inline)) void classify_v4(struct frame *f, u
+ 	}
+ 	n = mix(sa ^ mix(da ^ proto) ^ ports);
+ 	m->flow = n % AQM_NFLOW;
+-	m->sig = (n >> 16) ^ n;
++	m->sig = n >> 16;
+ 	if (proto != 6 || f->len > 14 + 20 + 60)
+ 		return;
+ 	w4 = fw(f, 4);
+diff --git a/tops.c b/tops.c
+index f2fbafc..3988690 100644
+--- a/tops.c
++++ b/tops.c
+@@ -525,6 +525,8 @@ static u32 rx_words_late(u32 d)
+ #define S_SC_MARKOVER	16	/* CE marks above three quarters of the cap (aqm_stats.mark_over) */
+ #define S_SC_HPERR	17	/* DRAM mode: write-backs of a marked head not done in time (frame sent unmarked) */
+ #define S_SC_LOOPS	18
++#define S_SC_MOVED	19	/* aqm_stats.moved and .shared: only where frames waited */
++#define S_SC_SHARED	20
+ /* download scheduler: CFG->sta_us, "STA1", then struct sta_stats, and the station that was held last: */
+ #define S_SC_STA	32
+ #define S_SC_STATAG	33
+@@ -1182,7 +1184,7 @@ static void sched_core(u32 core, u32 d, u32 *wl)
+ 	aqm_init(q, ac, CFG->feat & (d ? F_ACKF_DOWN : F_ACKF_UP), on_drop, &sc);
+ 	if (POOL->dram)		/* 4096 records do not fit in the DTCM: in the packet SRAM, shared by both schedulers */
+ 		aqm_pool(q, (void *)DREC, 4, DNID);
+-	for (k = 0; k <= S_SC_LOOPS; k++)
++	for (k = 0; k <= S_SC_SHARED; k++)
+ 		wr(st + 4 * k, 0);
+ 	wr(st + 4 * S_SC_RATE, rate);
+ 	pacer_init(&pc, rate, ccount());
+@@ -1235,7 +1237,7 @@ static void sched_core(u32 core, u32 d, u32 *wl)
+ 				nxt[c] = rdp(RXQ(c, d) + (rt[c] % QN) * 16 + 8);
+ 		}
+ 		for (got = 0;; got++) {
+-			u32 e, w0, w1, w2, id, tx, qid, room = QN - 1;
++			u32 e, w0, w1, w2, id, tx, qid, fi = 0, room = QN - 1;
+ 			struct aqm_pkt p;
+ 
+ 			c = order ? came_first(nxt[0], nxt[1]) : rt[0] == h[0];
+@@ -1256,6 +1258,8 @@ static void sched_core(u32 core, u32 d, u32 *wl)
+ 			qid = qids[tx & 0xf];
+ 			if (qid != 0xff)
+ 				tx = (tx & 0xf) | (qid & 0xf) << 4;
++			if (!(w2 & E_BYP))
++				fi = aqm_flow(q, w1 & 0xff, w1 >> 16);
+ 			if (done && STA_PORTS >> (tx & 0xf) & 1) {
+ 				u32 s = frame_sta(id, tx & 0xf);
+ 
+@@ -1270,10 +1274,10 @@ static void sched_core(u32 core, u32 d, u32 *wl)
+ 					if (s)		/* never held, but it is in the chip */
+ 						sta_sent(STAQ, s, now);
+ 				} else {
+-					aqm_station(q, w1 & 0xff, s);
++					aqm_station(q, fi, s);
+ 				}
+ 			} else if (!(w2 & E_BYP)) {
+-				aqm_station(q, w1 & 0xff, 0);
++				aqm_station(q, fi, 0);
+ 			}
+ 			if (w2 & E_BYP) {
+ 				/* LAN to LAN: straight to TX, no queue management, no pacing */
+@@ -1296,7 +1300,7 @@ static void sched_core(u32 core, u32 d, u32 *wl)
+ 			}
+ 			p.w0 = w0;
+ 			p.w3 = w1 >> 16 | (w2 & 0xff) << 16 | tx << 24;
+-			aqm_enqueue(q, id, &p, w1 & 0xff, (w1 >> 8) & 0xff, now);
++			aqm_enqueue(q, id, &p, fi, (w1 >> 8) & 0xff, now);
+ 		}
+ 		wr(RXQ_T(0, d), rt[0]);
+ 		wr(RXQ_T(1, d), rt[1]);
+@@ -1367,6 +1371,8 @@ static void sched_core(u32 core, u32 d, u32 *wl)
+ 			wr(st + 4 * S_SC_BYPASS, byp);
+ 			wr(st + 4 * S_SC_RATE, rate);
+ 			wr(st + 4 * S_SC_MARKOVER, q->st.mark_over);
++			wr(st + 4 * S_SC_MOVED, q->st.moved);
++			wr(st + 4 * S_SC_SHARED, q->st.shared);
+ 			wr(st + 4 * S_SC_HPERR, hperr);
+ 			wr(st + 4 * S_SC_LOOPS, loops);
+ 			if (done) {
+@@ -1428,6 +1434,8 @@ static void sched_core(u32 core, u32 d, u32 *wl)
+ 		wr(st + 4 * S_SC_BYPASS, byp);
+ 		wr(st + 4 * S_SC_RATE, rate);
+ 		wr(st + 4 * S_SC_MARKOVER, q->st.mark_over);
++		wr(st + 4 * S_SC_MOVED, q->st.moved);
++		wr(st + 4 * S_SC_SHARED, q->st.shared);
+ 		wr(st + 4 * S_SC_HPERR, hperr);
+ 		if (done) {
+ 			sta_stats(st, &last_sta);

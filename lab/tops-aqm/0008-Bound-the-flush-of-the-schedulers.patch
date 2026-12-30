@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 00:21:41 +0000
+Subject: [PATCH 08/42] Bound the flush of the schedulers
+
+At a stop a scheduler puts everything it still holds into its TX queue
+and waits while that is full, without an end and with its watchdog fed.
+The management core empties the queue for 200 ms. If more is left than
+goes out in that time (a slow port, or a TX that failed, with DRAM
+buffers), the scheduler stayed in that loop for good, stop() did not say
+so, and the next start failed with 0x200.
+
+Leave the loop at C_STOP 3 and wait for that before C_GO goes to 0, so
+that no scheduler writes a queue index after the next start has cleared
+it. Reply 0x4000 if a core was not done in time.
+
+Seen on a PC, with one process per core, a model of the TDMA that stops
+sending and queues of 32 entries: the next start gave 0x200, now the
+stop gives 0x5000 and the next start works.
+
+Signed-off-by: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+---
+ README.md |  2 +-
+ tops.c    | 16 +++++++++++-----
+ 2 files changed, 12 insertions(+), 6 deletions(-)
+
+diff --git a/README.md b/README.md
+index b53bbaa..bf18ac4 100644
+--- a/README.md
++++ b/README.md
+@@ -144,7 +144,7 @@ mtk-npu sends these to the management core. The reply is 0x300 + cmd.
+ | 0x1c | DRAM chunk: page aligned address below 4 GiB \| index 0 or 1, address 0 removes it |
+ | 0x1d | frames for info ports shorter than this (bytes) get a dropped frame in front when they need one, also while running; 0 = never (default 1024) |
+ | 0x20 | start: TDMA set-up, a few frames of its own to find the ring that is next (reply 0x400 if one is lost), cores run, then TOPS LIVE to the host |
+-| 0x21 | stop: drain port 10, send what is queued, TDMA off |
++| 0x21 | stop: drain port 10, send what is queued, TDMA off (reply 0x4000: a core was not done in time, frames were dropped) |
+ | 0x22 | statistics into the management core's DTCM (words 0-127, listed in tops.c) |
+ | 0x23 | test: inject frames to port 10 (closed loop) |
+ | 0x24 | test: post one faulty TX descriptor |
+diff --git a/tops.c b/tops.c
+index 544b2c7..3375fa7 100644
+--- a/tops.c
++++ b/tops.c
+@@ -1065,8 +1065,8 @@ static void sched_core(u32 core, u32 d, u32 *wl)
+ 			}
+ 		}
+ 	}
+-	/* stop: everything still queued goes out unpaced, then the management core sends it */
+-	for (;;) {
++	/* stop: everything still queued goes out unpaced, then the management core sends it, for as long as it does */
++	while (rd(C_STOP) == 2) {
+ 		u32 id, e;
+ 
+ 		wdt_kick(core, wl);
+@@ -1741,7 +1741,7 @@ static u32 tx_fault(void)
+ static u32 stop(void)
+ {
+ 	struct mstate *m = MS;
+-	u32 t0, tq, oq, err;
++	u32 t0, tq, oq, err, slow;
+ 
+ 	if (!m->running)
+ 		return 0x10;
+@@ -1773,11 +1773,17 @@ static u32 stop(void)
+ 	       ccount() - t0 < 100000u * MHZ)
+ 		tx_pass();
+ 	err = tdma_stop();
+-	wr(C_GO, 0);
++	/* a scheduler that still has frames drops them at C_STOP 3; it must be done before the next start clears the rings */
++	slow = rd(C_READY(0)) != 2 || rd(C_READY(1)) != 2 || rd(C_READY(2)) != 2 || rd(C_READY(3)) != 2;
+ 	wr(C_STOP, 3);
+ 	memw();
++	t0 = ccount();
++	while ((rd(C_READY(2)) != 2 || rd(C_READY(3)) != 2) && ccount() - t0 < 1000u * MHZ)
++		;
++	wr(C_GO, 0);
++	memw();
+ 	m->running = 0;
+-	return err | (m->done != m->ctx ? 0x1000 : 0);
++	return err | (m->done != m->ctx ? 0x1000 : 0) | (slow ? 0x4000 : 0);
+ }
+ 
+ /*

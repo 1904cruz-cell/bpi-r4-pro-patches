@@ -1,0 +1,279 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 09:25:46 +0000
+Subject: [PATCH 14/42] Take a new rate while the AQM runs
+
+Commands 0x11 and 0x12 were refused while the program runs, so another rate
+meant a stop and a start, with all queued frames sent unpaced. A program on the
+host that follows the rate of the line needs a change every few 100 ms.
+
+The management core now stores the rate at any time. The schedulers look at it
+where they write their counters, every 1024 rounds, so a frame costs nothing
+more. pacer_rate() changes the pacer in place: what is in the bucket stays, a
+debt too, because an empty bucket at every change would be a short pause.
+Only from and to rate 0 (no pacing) it starts empty.
+
+CoDel's target and the L4S step are limited to a quarter of the time the buffer
+holds, which depends on the rate. sched_target() does that at the start and
+at every change.
+
+A rate above 10 Gbit/s is refused with 0x12 now, it overflowed in pacer_init().
+
+Unit tests: the rate changes every ms between 20/50, 300/900 and 1000/10000
+Mbit/s, the bytes sent stay within a burst and a frame of the sum. All of
+tops.c on a PC with a simulated TDMA: six rates per direction under
+traffic, each measured within 1.8 % (eleven of twelve within 0.3 %), then
+1000 changes and a clean stop.
+
+Signed-off-by: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+---
+ README.md   |  2 +-
+ aqm.h       | 28 +++++++++++++++++++-------
+ test/test.c | 53 +++++++++++++++++++++++++++++++++++++++++++++++++
+ tops.c      | 57 ++++++++++++++++++++++++++++++++---------------------
+ 4 files changed, 109 insertions(+), 31 deletions(-)
+
+diff --git a/README.md b/README.md
+index bb56632..3b33132 100644
+--- a/README.md
++++ b/README.md
+@@ -135,7 +135,7 @@ mtk-npu sends these to the management core. The reply is 0x300 + cmd.
+ | cmd | argument |
+ |---|---|
+ | 0x10 | WAN PSE port |
+-| 0x11 / 0x12 | upload / download rate in kbps (0 = no pacing) |
++| 0x11 / 0x12 | upload / download rate in kbps, at most 10000000 (0 = no pacing), also while running. The scheduler takes it over when it next writes its counters, word 15 of them is the rate in use |
+ | 0x13 / 0x14 | CoDel target / interval in us (default 5000 / 100000, the target is lowered as above) |
+ | 0x15 | L4S step in us (default 1000) |
+ | 0x16 | features: 1 ECN, 2 L4S, 4 ACK filter up, 8 ACK filter down, 16 per-host fairness, 32 drop instead of mark on upload (default 31) |
+diff --git a/aqm.h b/aqm.h
+index 3256f43..cf3d87e 100644
+--- a/aqm.h
++++ b/aqm.h
+@@ -151,12 +151,13 @@ u32 aqm_flush_one(struct aqm *q);
+  * chunks for which no product leaves 32 bits (chunk * rq < 2^30, chunk * rem < 2^31), and only until the bucket is
+  * full, so a long idle gap costs at most a few hundred chunks. The bucket holds PACER_US of the rate, and at least two
+  * frames of 1538 bytes on the wire: time beyond a full bucket is lost, and at 10 Gbit/s two frames are only 1970
+- * cycles, less than a scheduler round that takes in a few frames. It has to stay below 2^14 bytes (2^30 tokens), so
+- * that a full bucket plus one chunk fits in an s32; 10 us at 10 Gbit/s are 12500 bytes.
++ * cycles, less than a scheduler round that takes in a few frames. A full bucket plus one chunk (2^30 tokens and a few)
++ * has to fit in an s32; 10 us at 10 Gbit/s are 12500 bytes.
+  */
+ #define PACER_US	10u
+ #define PACER_MIN	(2u * 1538u)
+-#define PACER_MAX	16383u
++#define PACER_MAX	16381u
++#define RATE_MAX	10000000u	/* kbit/s */
+ 
+ struct pacer {
+ 	u32 rate;	/* kbit/s, 0 = no pacing */
+@@ -165,14 +166,20 @@ struct pacer {
+ 	u32 last;
+ };
+ 
+-static inline void pacer_init(struct pacer *p, u32 rate_kbps, u32 now)
++/*
++ * A new rate, also while frames flow. What is in the bucket stays, a debt too: with an empty one every change would
++ * cost a short pause. acc counts parts of a token, whatever the rate. Without pacing nobody keeps the bucket: from and
++ * to rate 0 it starts empty.
++ */
++static inline void pacer_rate(struct pacer *p, u32 rate_kbps)
+ {
+ 	u32 burst = rate_kbps / 8000u * PACER_US;	/* bytes */
+ 
++	if (!p->rate || !rate_kbps)
++		p->tokens = p->acc = 0;
+ 	p->rate = rate_kbps;
+-	p->rq = (rate_kbps * 256u) / 25000u;	/* rate_kbps <= 10^7: the product stays below 2^32 */
++	p->rq = (rate_kbps * 256u) / 25000u;	/* rate_kbps <= RATE_MAX: the product stays below 2^32 */
+ 	p->rem = (rate_kbps * 256u) % 25000u;
+-	p->acc = 0;
+ 	p->chunk = 85899;			/* 85899 * 24999 < 2^31 */
+ 	if (p->rq && 0x40000000u / p->rq < p->chunk)
+ 		p->chunk = 0x40000000u / p->rq;
+@@ -181,8 +188,15 @@ static inline void pacer_init(struct pacer *p, u32 rate_kbps, u32 now)
+ 	if (burst > PACER_MAX)
+ 		burst = PACER_MAX;
+ 	p->burst = (s32)(burst << 16);
+-	p->tokens = 0;
++	if (p->tokens > p->burst)
++		p->tokens = p->burst;
++}
++
++static inline void pacer_init(struct pacer *p, u32 rate_kbps, u32 now)
++{
++	p->rate = 0;
+ 	p->last = now;
++	pacer_rate(p, rate_kbps);
+ }
+ 
+ static inline void pacer_tick(struct pacer *p, u32 now)
+diff --git a/test/test.c b/test/test.c
+index 7b81e48..204db1b 100644
+--- a/test/test.c
++++ b/test/test.c
+@@ -796,6 +796,55 @@ static void t_pacer(u32 kbps, u32 step)
+ 	      "pacer %u kbit/s, every %u cycles: %u frames in 1 s, want %.1f", kbps, step, frames, want);
+ }
+ 
++/*
++ * pacer_rate(): the rate changes every ms, up and down. What went out is the sum of what each ms allowed, give or take
++ * the burst: no change may cost a pause or give frames away.
++ */
++static void t_pacer_rate(u32 lo, u32 hi)
++{
++	struct pacer p;
++	u32 now = 0xfff00000u, ms, end, most;
++	double want = 0, sent = 0;
++
++	pacer_init(&p, hi, now);
++	most = p.burst >> 16;
++	for (ms = 0; ms < 1000; ms++) {
++		u32 r = ms & 1 ? lo : hi;
++
++		pacer_rate(&p, r);
++		CHECK(p.rate == r && p.tokens <= p.burst, "pacer_rate %u: %d tokens, burst %d", r, p.tokens, p.burst);
++		want += r / 8.0;
++		for (end = now + 800000; now != end; now += 1000) {
++			pacer_tick(&p, now + 1000);
++			while (pacer_may_send(&p)) {
++				pacer_sent(&p, 1538);
++				sent += 1538;
++			}
++		}
++	}
++	CHECK(sent >= want - 1538 && sent <= want + most + 1538, "pacer %u/%u kbit/s: %.0f bytes in 1 s, want %.0f",
++	      lo, hi, sent, want);
++	/* a full bucket of a high rate does not become a burst at a low one, and a debt is not forgiven */
++	pacer_rate(&p, hi);
++	pacer_tick(&p, now += 8000000);
++	pacer_rate(&p, lo);
++	CHECK(p.tokens <= p.burst, "pacer %u to %u kbit/s: %d tokens, burst %d", hi, lo, p.tokens, p.burst);
++	pacer_sent(&p, 9000);
++	most = p.tokens;
++	pacer_rate(&p, hi);
++	CHECK((s32)most < 0 && p.tokens == (s32)most, "pacer: a debt of %d became %d", (s32)most, p.tokens);
++	/* no pacing and back */
++	pacer_rate(&p, 0);
++	pacer_tick(&p, now += 1000);
++	CHECK(pacer_may_send(&p), "pacer: rate 0 does not send");
++	pacer_rate(&p, lo);
++	CHECK(p.last == now && !p.tokens && !p.acc, "pacer: back from rate 0 with %d old tokens", p.tokens);
++	pacer_tick(&p, now += 8000000);
++	pacer_rate(&p, 0);
++	pacer_rate(&p, lo);
++	CHECK(!p.tokens, "pacer: a full bucket from before rate 0, %d tokens", p.tokens);
++}
++
+ int main(void)
+ {
+ 	for (slots = 0; slots < 2; slots++) {
+@@ -834,6 +883,10 @@ int main(void)
+ 		t_pacer(10000000, 1000);
+ 		t_pacer(1000000, 19000);	/* a slow round: two frames at 1 Gbit/s are 19687 cycles */
+ 		t_pacer(5000000, 7000);
++		t_pacer_rate(20000, 50000);
++		t_pacer_rate(300000, 900000);
++		t_pacer_rate(1000000, 10000000);
++		t_pacer_rate(50, 5000);		/* below 98 kbit/s rq is 0 */
+ 		t_pacer(10000000, 7000);
+ 	}
+ 	printf("%d checks, %d failed\n", checks, fails);
+diff --git a/tops.c b/tops.c
+index ecc042c..2cf39ec 100644
+--- a/tops.c
++++ b/tops.c
+@@ -912,6 +912,27 @@ static inline u32 came_first(u32 a, u32 b)
+ 	return (s32)((b >> E_SEQ << E_SEQ) - (a >> E_SEQ << E_SEQ)) < 0;
+ }
+ 
++/*
++ * The queue holds at most the pool (cap frames), which with pacing is cap * 1538 * 8 bits / rate of time. CoDel's
++ * target and the L4S step are kept at a quarter of that, because otherwise the buffer limit drops first and CoDel
++ * never acts (measured on an R4 Pro: 6.7 % overflow drops, 0 CoDel drops)
++ */
++static void sched_target(struct aqm_cfg *ac, u32 rate)
++{
++	u32 tgt = CFG->target_us, l4s = CFG->l4s_us, mbps = rate / 1000;
++
++	if (mbps) {
++		u32 buf_us = (CFG->cap * 12304u) / mbps;
++
++		if (tgt > buf_us / 4)
++			tgt = buf_us / 4;
++		if (l4s > buf_us / 4)
++			l4s = buf_us / 4;
++	}
++	ac->target = tgt * MHZ;
++	ac->l4s_step = l4s * MHZ;
++}
++
+ /* scheduler core: d = 0 upload, 1 download */
+ static void sched_core(u32 core, u32 d, u32 *wl)
+ {
+@@ -924,27 +945,9 @@ static void sched_core(u32 core, u32 d, u32 *wl)
+ 	struct pacer pc;
+ 	u8 qids[16];
+ 
+-	for (k = 0; k < 16; k++)		/* the configuration changes only while the cores are stopped */
++	for (k = 0; k < 16; k++)		/* these change only while the cores are stopped */
+ 		qids[k] = CFG->qid[k];
+-	{
+-		/*
+-		 * the queue holds at most the pool (cap frames), which with pacing is cap * 1538 * 8 bits / rate of
+-		 * time. CoDel's target and the L4S step are kept at a quarter of that, because otherwise the buffer limit
+-		 * drops first and CoDel never acts (measured on an R4 Pro: 6.7 % overflow drops, 0 CoDel drops)
+-		 */
+-		u32 tgt = CFG->target_us, l4s = CFG->l4s_us, mbps = rate / 1000;
+-
+-		if (mbps) {
+-			u32 buf_us = (CFG->cap * 12304u) / mbps;
+-
+-			if (tgt > buf_us / 4)
+-				tgt = buf_us / 4;
+-			if (l4s > buf_us / 4)
+-				l4s = buf_us / 4;
+-		}
+-		ac->target = tgt * MHZ;
+-		ac->l4s_step = l4s * MHZ;
+-	}
++	sched_target(ac, rate);
+ 	ac->interval = CFG->interval_us * MHZ;
+ 	ac->feat = CFG->feat;
+ 	if (!d && (CFG->feat & F_DROP_UP))	/* upload marks never reach the sender: drop instead (aqm.h) */
+@@ -960,6 +963,7 @@ static void sched_core(u32 core, u32 d, u32 *wl)
+ 		aqm_pool(q, (void *)DREC, 4, DNID);
+ 	for (k = 0; k <= S_SC_LOOPS; k++)
+ 		wr(st + 4 * k, 0);
++	wr(st + 4 * S_SC_RATE, rate);
+ 	pacer_init(&pc, rate, ccount());
+ 	wr(C_BACKLOG(d), 0);
+ 	while (rd(C_STOP) < 2) {
+@@ -1075,8 +1079,13 @@ static void sched_core(u32 core, u32 d, u32 *wl)
+ 		}
+ 		wr(C_BACKLOG(d), q->st.backlog);
+ 		if (!(loops & 1023)) {
+-			u32 *s = (u32 *)&q->st, ep = rd(C_EPOCH);
++			u32 *s = (u32 *)&q->st, ep = rd(C_EPOCH), r = d ? CFG->rate_down : CFG->rate_up;
+ 
++			if (r != rate) {	/* commands 0x11 and 0x12 while running */
++				rate = r;
++				pacer_rate(&pc, rate);
++				sched_target(ac, rate);
++			}
+ 			for (k = 0; k < 12; k++)
+ 				wr(st + 4 * k, s[k]);
+ 			wr(st + 4 * S_SC_PACEWAIT, pacewait);
+@@ -2010,8 +2019,10 @@ static void stats(void)
+ 
+ static u32 command(u32 cmd, u32 arg)
+ {
+-	if (cmd >= 0x10 && cmd <= 0x1c && MS->running)
+-		return 0x10;		/* configuration only while stopped */
++	if (cmd >= 0x10 && cmd <= 0x1c && cmd != 0x11 && cmd != 0x12 && MS->running)
++		return 0x10;		/* configuration only while stopped, except for the rates */
++	if ((cmd == 0x11 || cmd == 0x12) && arg > RATE_MAX)
++		return 0x12;
+ 	switch (cmd) {
+ 	case 0x10: CFG->wan_port = arg & 0xf; return 0;
+ 	case 0x11: CFG->rate_up = arg; return 0;

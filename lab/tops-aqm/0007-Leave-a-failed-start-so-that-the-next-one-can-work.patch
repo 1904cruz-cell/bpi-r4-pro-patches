@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 00:21:41 +0000
+Subject: [PATCH 07/42] Leave a failed start so that the next one can work
+
+If a core did not report ready, start() returned 0x200 with the TDMA on
+and C_GO set. The cores that did run only look at C_STOP, so they never
+got back to wait_go(), and every further start failed the same way and
+wrote the rings anew under them. Stop them as command 0x21 does.
+
+Seen on a PC, with one process per core and a
+model of the TDMA: after a start with one core halted no further start
+worked, now the next one does.
+
+Signed-off-by: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+---
+ tops.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/tops.c b/tops.c
+index a74935c..544b2c7 100644
+--- a/tops.c
++++ b/tops.c
+@@ -1375,6 +1375,8 @@ static void turn_check(void)
+ 		wr(C_ORDER, 0);
+ }
+ 
++static u32 stop(void);
++
+ static u32 start(void)
+ {
+ 	struct mstate *m = MS;
+@@ -1474,9 +1476,11 @@ static u32 start(void)
+ 	m->stall_t0 = ccount();
+ 	wr(C_GO, 1);
+ 	memw();
+-	if (all_ready(1))
+-		return 0x200;
+ 	m->running = 1;
++	if (all_ready(1)) {
++		stop();			/* else the cores that do run never wait for a start again */
++		return 0x200;
++	}
+ 	to_host(0, MSG_TOPS_LIVE, 0);
+ 	return 0;
+ }

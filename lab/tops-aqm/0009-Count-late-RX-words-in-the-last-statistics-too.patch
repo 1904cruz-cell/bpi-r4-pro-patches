@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 00:21:41 +0000
+Subject: [PATCH 09/42] Count late RX words in the last statistics, too
+
+The two counters of rx_words_late() were not written when an RX core
+stops, so the last up to 1024 rounds were missing from them.
+
+Signed-off-by: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+---
+ tops.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/tops.c b/tops.c
+index 3375fa7..4c6d98a 100644
+--- a/tops.c
++++ b/tops.c
+@@ -825,6 +825,8 @@ static void rx_core(u32 c, u32 *wl)
+ 	wr(st + 4 * S_RX_HPERR, hperr);
+ 	wr(st + 4 * S_RX_STALE, stale);
+ 	wr(st + 4 * S_RX_STALEFIX, stalefix);
++	wr(st + 4 * S_RX_TORN, torn[0]);
++	wr(st + 4 * (S_RX_TORN + 1), torn[1]);
+ 	wr(st + 4 * S_RX_SHORT, shrt);
+ 	/*
+ 	 * Stopped: report it, then keep the rings moving until the management core has turned the TDMA off (C_GO 0),

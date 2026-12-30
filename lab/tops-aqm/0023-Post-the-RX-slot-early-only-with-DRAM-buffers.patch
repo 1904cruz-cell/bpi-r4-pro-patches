@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 17:00:34 +0000
+Subject: [PATCH 23/42] Post the RX slot early only with DRAM buffers
+
+Posting the slot's next buffer in front of classify() pays where a copy of the head runs meanwhile, that is with
+DRAM buffers. With SRAM buffers there is nothing to wait for, and the early post costs: measured on the router in
+the loop test, a receive worker takes 1894 cycles per 1514-byte frame with the early post and
+1798 without (three runs each), and 1165 against 1144 per 128-byte frame (one run). With DRAM buffers it saves 85 to
+150 cycles per frame. Why it costs with SRAM buffers, and more with large frames, is not known. It is not the TDMA
+filling the slot at once: a posted slot is the TDMA's only after RX_CRX has been written at the end of the round, in
+either order.
+
+So post the slot in front of classify() in DRAM mode and behind it, as it was, in SRAM mode. A frame without a done
+flag still waits TORN_LATE in SRAM mode, where the version before never waits: words 4 to 7 are read in front of classify() in
+both modes, and the wait keeps that read late. rxid[] gets the buffer's number at once in both modes; nothing reads
+it before the slot's next turn. The late post takes the slot and the number from there again instead of keeping two
+more values over classify().
+
+Counted on a PC (QEMU user mode, dc233c): 11 to 20 instructions more per frame in both modes, the same accesses.
+
+test: builds, test suite and five-core model (SRAM buffers, so the late post) as before.
+
+Signed-off-by: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+---
+ tops.c | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/tops.c b/tops.c
+index e2652be..8c873ab 100644
+--- a/tops.c
++++ b/tops.c
+@@ -743,7 +743,8 @@ static void rx_core(u32 c, u32 *wl)
+ 
+ 					/*
+ 					 * DRAM mode: the copy of the head runs while the slot gets its next buffer, and
+-					 * head_get() waits for what is left of it
++					 * head_get() waits for what is left of it. SRAM mode: no copy to wait for,
++					 * and the slot gets its buffer behind classify(), see there
+ 					 */
+ 					if (pl->dram)
+ 						hp_start(PKT(id), f.base, HDRLEN);
+@@ -775,7 +776,8 @@ static void rx_core(u32 c, u32 *wl)
+ 						wrp(RXINFO(id) + 16, w7);
+ 					}
+ 					rxid[k][next[k]] = nid;
+-					post_rx(d, PKT(nid));
++					if (pl->dram)
++						post_rx(d, PKT(nid));
+ 					if (pl->dram && head_get(id, &f, &stale, &stalefix)) {
+ 						hperr++;		/* the head did not arrive: frame dropped */
+ 						freel[nf++] = id;
+@@ -833,6 +835,12 @@ static void rx_core(u32 c, u32 *wl)
+ 						frames++;
+ 						bytes += len;
+ 					}
++					/*
++					 * SRAM mode: only now. Measured: posted in front of classify(), a 1514-byte
++					 * frame costs about 100 cycles more
++					 */
++					if (!pl->dram)
++						post_rx(RXRING(2 * c + k) + next[k] * 32, PKT(rxid[k][next[k]]));
+ 				}
+ 				next[k] = (next[k] + 1) & (rxn - 1);
+ 				seq[k] += NRX;

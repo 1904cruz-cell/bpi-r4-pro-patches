@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 17:18:49 +0000
+Subject: [PATCH 22/42] Keep an RX slot without a done flag for 3 us
+
+A frame whose word 7 shows no done flag keeps its slot until TORN_LATE after the first look at that word, so that a
+late second half of the descriptor does not fall into the slot's next turn. 1.5 us (1200 cycles) were meant to be
+about the time the old order gave, with post_rx() behind classify(). Measured on the router in the loop test, a
+frame takes a receive worker of the version before 1325 cycles with SRAM buffers and 128 bytes, and with DRAM buffers between 1860
+(128 bytes) and 2330 (1514 and 128 bytes mixed, under memory load). All but 150 to 250 cycles of that lie between
+that look and post_rx(). So with DRAM buffers 1.5 us can give the slot back several hundred cycles earlier than
+before. 3 us (2400 cycles) are not less than the old order gave in any case that was measured.
+
+This costs nothing where the flags come: on the router the counters of late and missing second halves stayed 0 in
+all runs. A device that never sets the flag pays the wait for every frame once the wait for the flag is switched
+off (TORN_OFF): up to 2400 cycles per frame, less what the frame does meanwhile. That is far slower than without
+the early post, and than the version before, which does not wait at all then. There S_RX_TORN + 1 counts up, and this order of
+things should not be used.
+
+Whether 3 us are enough is as unknown as before: nothing in the sources bounds the second half.
+
+test: builds, test suite and five-core model as before (the model has the flag come with word 1 or never).
+
+Signed-off-by: Manuel Garcia <1904cruz-cell@users.noreply.github.com>
+---
+ tops.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/tops.c b/tops.c
+index 1f43fa6..e2652be 100644
+--- a/tops.c
++++ b/tops.c
+@@ -479,7 +479,7 @@ static inline void post_rx(u32 d, u32 buf)
+  */
+ #define TORN_WAIT	(2u * MHZ)
+ #define TORN_OFF	64u
+-#define TORN_LATE	(3u * MHZ / 2)	/* from the first look at word 7 to the late one, about as it was */
++#define TORN_LATE	(3u * MHZ)	/* from the first look at word 7 to the late one, not less than it was */
+ 
+ static u32 rx_words_late(u32 d)
+ {
